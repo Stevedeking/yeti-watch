@@ -27,18 +27,39 @@ async function lastOk(env) {
   return row ? n(row.value) : null;
 }
 
+// Per-side thresholds, e.g. {ask: 5000, bid: 10000}. SQL helper picks by side.
+const THR = "(CASE side WHEN 'ask' THEN ? ELSE ? END)";
+
+// Effective fill = the larger of what the order-update feed implies and what the
+// trades table says this order made as a maker. Two independent signals, so a
+// fill missed by one is still caught by the other.
+const ORDERS_WITH_FILLS = `
+  WITH tv AS (
+    SELECT maker_order_id AS oid, SUM(base_volume) AS vol
+      FROM trades WHERE maker_order_id != '' GROUP BY maker_order_id
+  ),
+  o AS (
+    SELECT orders.*,
+           MAX(orders.filled_quantity, MIN(orders.original_quantity, COALESCE(tv.vol, 0))) AS fill_eff
+      FROM orders LEFT JOIN tv ON tv.oid = orders.order_id
+  )`;
+
+async function trackingSince(env) {
+  const row = await env.DB.prepare("SELECT MIN(ts) AS t FROM order_events").first();
+  return row && row.t ? n(row.t) : null;
+}
+
 /** Wall levels currently resting on the book, joined to what we've individually seen. */
-export async function openWalls(env, { threshold, windowMs, now = Date.now() }) {
+export async function openWalls(env, { threshold, now = Date.now() }) {
   const book = await readBook(env);
   if (!book) return [];
 
   const levels = [
-    ...book.asks.filter((l) => l.quantity >= threshold).map((l) => ({ ...l, side: "ask" })),
-    ...book.bids.filter((l) => l.quantity >= threshold).map((l) => ({ ...l, side: "bid" })),
+    ...book.asks.filter((l) => l.quantity >= threshold.ask).map((l) => ({ ...l, side: "ask" })),
+    ...book.bids.filter((l) => l.quantity >= threshold.bid).map((l) => ({ ...l, side: "bid" })),
   ];
   if (!levels.length) return [];
 
-  // one query for every tracked order still active at any of these prices.
   // NOTE: bind numbers, not decimal strings — SQLite orders REAL before TEXT,
   // so a string bind silently never matches.
   const prices = [...new Set(levels.map((l) => Number(l.price.toFixed(8))))];
@@ -59,11 +80,13 @@ export async function openWalls(env, { threshold, windowMs, now = Date.now() }) 
   const coverage = new Map(
     (results || []).map((r) => [`${r.side}|${Number(r.price_key).toFixed(8)}`, r])
   );
+  const since = await trackingSince(env);
 
   return levels
     .map((l) => {
       const c = coverage.get(`${l.side}|${l.price.toFixed(8)}`);
       const trackedQty = n(c?.open_qty, 0);
+      const tracked = n(c?.active_orders, 0) > 0;
       return {
         side: l.side,
         price: l.price,
@@ -72,82 +95,119 @@ export async function openWalls(env, { threshold, windowMs, now = Date.now() }) 
         trackedQuantity: trackedQty,
         coveragePct: l.quantity > 0 ? Math.min(100, Math.round((trackedQty / l.quantity) * 100)) : 0,
         oldestActiveAt: c?.oldest ?? null,
+        // nothing tracked here: either it was resting before Yeti started watching,
+        // or it is brand new. Say so instead of leaving the card blank.
+        untracked: tracked ? null : "unseen",
+        trackingSince: since,
       };
     })
     .sort((a, b) => b.bookQuantity - a.bookQuantity);
 }
 
-/** Completed wall buckets inside the rolling window, bucketed by the price frozen at completion. */
-export async function wallHistory(env, { threshold, windowMs, now = Date.now() }) {
+/**
+ * Completed wall levels inside the rolling window, bucketed by the price frozen
+ * at completion. Ranked by volume (not recency) so the list covers the whole
+ * window instead of the last minute of churn.
+ */
+export async function wallHistory(env, { threshold, windowMs, now = Date.now(), limit = 40 }) {
   const { results } = await env.DB.prepare(
-    `SELECT side,
+    `${ORDERS_WITH_FILLS}
+     SELECT side,
             cancel_price AS price,
             COUNT(*)     AS orders_observed,
             SUM(original_quantity) AS total_qty,
-            SUM(filled_quantity)   AS filled_qty,
-            SUM(CASE WHEN filled_quantity > 0
-                     THEN original_quantity - filled_quantity ELSE 0 END) AS cx_partial,
-            SUM(CASE WHEN filled_quantity = 0 AND full_life = 1 AND saw_active = 1
+            MAX(original_quantity) AS max_order,
+            SUM(fill_eff)          AS filled_qty,
+            SUM(CASE WHEN fill_eff > 0
+                     THEN original_quantity - fill_eff ELSE 0 END) AS cx_partial,
+            SUM(CASE WHEN fill_eff = 0 AND full_life = 1 AND saw_active = 1
                      THEN original_quantity ELSE 0 END) AS cx_no_fill,
-            SUM(CASE WHEN filled_quantity = 0 AND (full_life = 0 OR saw_active = 0)
+            SUM(CASE WHEN fill_eff = 0 AND (full_life = 0 OR saw_active = 0)
                      THEN original_quantity ELSE 0 END) AS cx_unverified,
             SUM(remaining_quantity) AS rest_open,
-            MAX(completed_at) AS last_change
-       FROM orders
+            MAX(completed_at) AS last_change,
+            MIN(completed_at) AS first_change,
+            COUNT(*) OVER () AS total_levels
+       FROM o
       WHERE status IN ('Canceled', 'Filled')
         AND completed_at >= ?
         AND cancel_price IS NOT NULL
       GROUP BY side, cancel_price
-     HAVING SUM(original_quantity) >= ?
-      ORDER BY last_change DESC
-      LIMIT 30`
+     HAVING SUM(original_quantity) >= ${THR}
+      ORDER BY total_qty DESC
+      LIMIT ?`
   )
-    .bind(now - windowMs, threshold)
+    .bind(now - windowMs, threshold.ask, threshold.bid, limit)
     .all();
 
-  return (results || []).map((r) => ({
+  const rows = (results || []).map((r) => ({
     side: r.side,
     price: n(r.price),
     ordersObserved: n(r.orders_observed),
     totalQuantity: n(r.total_qty),
+    largestOrder: n(r.max_order),
     filledQuantity: n(r.filled_qty),
     cancelledPartial: n(r.cx_partial),
     cancelledNoFill: n(r.cx_no_fill),
     cancelledUnverified: n(r.cx_unverified),
     lastChange: n(r.last_change),
+    firstChange: n(r.first_change),
   }));
+
+  return {
+    rows,
+    totalLevels: results && results.length ? n(results[0].total_levels) : 0,
+    spanMs: rows.length
+      ? Math.max(...rows.map((r) => r.lastChange)) - Math.min(...rows.map((r) => r.firstChange))
+      : 0,
+  };
 }
 
 export async function summary(env, { threshold, windowMs, now = Date.now() }) {
   const book = await readBook(env);
   const bestAsk = book?.asks?.[0]?.price ?? null;
   const bestBid = book?.bids?.[0]?.price ?? null;
+  const minRest = n(env.MIN_REST_MS, 10000);
+  const sustained = n(env.SUSTAINED_MS, 60000);
 
   const totals = await env.DB.prepare(
-    `SELECT
-       -- honest claim: only orders we watched from birth AND saw resting can be
-       -- called a bluff. Everything else is reported as "unverified".
-       SUM(CASE WHEN status = 'Canceled' AND filled_quantity = 0
+    `${ORDERS_WITH_FILLS}
+     SELECT
+       -- only orders watched from birth AND seen resting can be called a bluff;
+       -- everything else is "unverified".
+       SUM(CASE WHEN status = 'Canceled' AND fill_eff = 0
                  AND full_life = 1 AND saw_active = 1
                  AND (completed_at - first_seen) >= ?
                 THEN original_quantity ELSE 0 END) AS cx_no_fill,
-       SUM(CASE WHEN status = 'Canceled' AND filled_quantity > 0
-                THEN original_quantity - filled_quantity ELSE 0 END) AS cx_partial,
-       SUM(CASE WHEN status = 'Canceled' AND filled_quantity > 0
-                THEN filled_quantity ELSE 0 END) AS filled_before_cancel,
-       SUM(CASE WHEN status = 'Canceled' AND filled_quantity = 0
+       COUNT(CASE WHEN status = 'Canceled' AND fill_eff = 0
+                 AND full_life = 1 AND saw_active = 1
+                 AND (completed_at - first_seen) >= ? THEN 1 END) AS cx_no_fill_orders,
+       -- same, but only orders that rested a long time: strips out market-maker
+       -- requoting, where one order is replaced every few seconds
+       SUM(CASE WHEN status = 'Canceled' AND fill_eff = 0
+                 AND full_life = 1 AND saw_active = 1
+                 AND (completed_at - first_seen) >= ?
+                THEN original_quantity ELSE 0 END) AS cx_no_fill_sustained,
+       COUNT(CASE WHEN status = 'Canceled' AND fill_eff = 0
+                 AND full_life = 1 AND saw_active = 1
+                 AND (completed_at - first_seen) >= ? THEN 1 END) AS cx_no_fill_sustained_orders,
+       SUM(CASE WHEN status = 'Canceled' AND fill_eff > 0
+                THEN original_quantity - fill_eff ELSE 0 END) AS cx_partial,
+       SUM(CASE WHEN status = 'Canceled' AND fill_eff > 0
+                THEN fill_eff ELSE 0 END) AS filled_before_cancel,
+       SUM(CASE WHEN status = 'Canceled' AND fill_eff = 0
                  AND (full_life = 0 OR saw_active = 0)
                 THEN original_quantity ELSE 0 END) AS cx_unverified,
        COUNT(*) AS completed
-     FROM orders
+     FROM o
     WHERE status IN ('Canceled', 'Filled')
       AND completed_at >= ?
-      AND original_quantity >= ?`
+      AND original_quantity >= ${THR.replace("side", "o.side")}`
   )
-    .bind(n(env.MIN_REST_MS, 10000), now - windowMs, threshold)
+    .bind(minRest, minRest, sustained, sustained, now - windowMs, threshold.ask, threshold.bid)
     .first();
 
-  const walls = await openWalls(env, { threshold, windowMs, now });
+  const walls = await openWalls(env, { threshold, now });
   const ok = await lastOk(env);
 
   return {
@@ -163,13 +223,67 @@ export async function summary(env, { threshold, windowMs, now = Date.now() }) {
         : null,
     windowMs,
     threshold,
+    minRestMs: minRest,
+    sustainedMs: sustained,
     openWalls: walls.length,
     completedWalls: n(totals?.completed, 0),
     cancelledNoFill: n(totals?.cx_no_fill, 0),
+    cancelledNoFillOrders: n(totals?.cx_no_fill_orders, 0),
+    cancelledNoFillSustained: n(totals?.cx_no_fill_sustained, 0),
+    cancelledNoFillSustainedOrders: n(totals?.cx_no_fill_sustained_orders, 0),
     cancelledPartial: n(totals?.cx_partial, 0),
     filledBeforeCancel: n(totals?.filled_before_cancel, 0),
-    // cancelled with nothing filled, but we didn't witness the full life —
-    // shown separately rather than folded into the headline number
+    // cancelled with nothing filled, but we didn't witness the full life
     cancelledUnverified: n(totals?.cx_unverified, 0),
+  };
+}
+
+/**
+ * Is fill detection real or weak? Compares the two independent fill signals over
+ * the window: fills implied by the order-update feed vs maker volume in trades.
+ */
+export async function fillAudit(env, { windowMs, now = Date.now() }) {
+  const since = now - windowMs;
+  const row = await env.DB.prepare(
+    `WITH tv AS (
+       SELECT maker_order_id AS oid, SUM(base_volume) AS vol
+         FROM trades WHERE maker_order_id != '' AND ts >= ? GROUP BY maker_order_id
+     )
+     SELECT
+       COUNT(*)                                                        AS orders,
+       SUM(orders.filled_quantity)                                     AS derived_filled,
+       SUM(COALESCE(tv.vol, 0))                                        AS trade_filled,
+       SUM(CASE WHEN orders.filled_quantity = 0 AND COALESCE(tv.vol,0) > 0 THEN 1 ELSE 0 END)
+                                                                       AS fills_missed_by_feed,
+       SUM(CASE WHEN orders.filled_quantity > 0 AND COALESCE(tv.vol,0) = 0 THEN 1 ELSE 0 END)
+                                                                       AS fills_missed_by_trades,
+       SUM(CASE WHEN orders.filled_quantity = 0 AND COALESCE(tv.vol,0) > 0
+                THEN tv.vol ELSE 0 END)                                AS volume_missed_by_feed
+      FROM orders LEFT JOIN tv ON tv.oid = orders.order_id
+     WHERE orders.status IN ('Canceled','Filled') AND orders.completed_at >= ?`
+  )
+    .bind(since, since)
+    .first();
+
+  const tr = await env.DB.prepare(
+    `SELECT COUNT(*) AS trades, SUM(base_volume) AS volume,
+            SUM(CASE WHEN maker_order_id != '' AND maker_order_id NOT IN (SELECT order_id FROM orders)
+                     THEN base_volume ELSE 0 END) AS volume_untracked_maker
+       FROM trades WHERE ts >= ?`
+  )
+    .bind(since)
+    .first();
+
+  return {
+    windowMs,
+    completedOrders: n(row?.orders),
+    derivedFilled: n(row?.derived_filled),
+    tradeFilled: n(row?.trade_filled),
+    ordersWithFillMissedByFeed: n(row?.fills_missed_by_feed),
+    volumeMissedByFeed: n(row?.volume_missed_by_feed),
+    ordersWithFillMissedByTrades: n(row?.fills_missed_by_trades),
+    trades: n(tr?.trades),
+    tradeVolume: n(tr?.volume),
+    tradeVolumeFromUntrackedMakers: n(tr?.volume_untracked_maker),
   };
 }

@@ -746,3 +746,9 @@ body {
     animation: none !important;
   }
 }
+
+.wall-meta {
+  font-size: 13px;
+  color: var(--muted);
+  padding: 4px 2px 0;
+}

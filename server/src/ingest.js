@@ -119,7 +119,11 @@ export function applyUpdate(order, ev) {
   if (!order) {
     // F-01: the "no fill" claim is only defensible for orders we watched from
     // birth. `full_life` records whether the first event we saw was the Placed.
-    const born = status === "Active" && r8(orig) === r8(rem);
+    // Must be an actual Placed event. A Modified row with orig == rem (a re-price
+    // or resize with no fill) is NOT birth: the order was placed earlier, and
+    // calling it born overstated "cancelled, no fill".
+    const rawPlaced = String(ev.status || "").toLowerCase() === "placed";
+    const born = rawPlaced && r8(orig) === r8(rem);
     order = {
       order_id: String(ev.order_id),
       side: sideOf(ev.type),

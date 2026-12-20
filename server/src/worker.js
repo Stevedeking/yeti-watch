@@ -1,5 +1,5 @@
 import { ingest } from "./ingest.js";
-import { openWalls, wallHistory, summary, readBook } from "./queries.js";
+import { openWalls, wallHistory, summary, readBook, fillAudit } from "./queries.js";
 
 // Treat null / "" / NaN as "not provided". Plain Number(null) is 0, which is
 // finite, so searchParams.get("x") === null used to turn every default into 0.
@@ -20,8 +20,13 @@ const json = (data, { status = 200, maxAge = 5 } = {}) =>
   });
 
 function apiParams(env, url) {
+  // ?threshold=N overrides both sides; otherwise sell and buy have their own
+  // defaults (5,000 / 10,000 SUI), matching what the page advertises.
+  const override = url.searchParams.get("threshold");
+  const ask = n(override, n(env.WALL_THRESHOLD_ASK, 5000));
+  const bid = n(override, n(env.WALL_THRESHOLD_BID, n(env.WALL_THRESHOLD, 10000)));
   return {
-    threshold: n(url.searchParams.get("threshold"), n(env.WALL_THRESHOLD, 10000)),
+    threshold: { ask, bid },
     windowMs: n(url.searchParams.get("window"), n(env.WINDOW_MS, 1800000)),
   };
 }
@@ -34,7 +39,7 @@ async function handleApi(req, env, url) {
       return json(await summary(env, params));
 
     case "/api/walls": {
-      const [open, history] = await Promise.all([
+      const [open, hist] = await Promise.all([
         openWalls(env, params),
         wallHistory(env, params),
       ]);
@@ -44,9 +49,14 @@ async function handleApi(req, env, url) {
         threshold: params.threshold,
         windowMs: params.windowMs,
         open,
-        history,
+        history: hist.rows,
+        historyLevels: hist.totalLevels,
+        historySpanMs: hist.spanMs,
       });
     }
+
+    case "/api/audit":
+      return json(await fillAudit(env, params), { maxAge: 10 });
 
     case "/api/book": {
       const book = await readBook(env);

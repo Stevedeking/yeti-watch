@@ -884,21 +884,51 @@ function historyLabel(h) {
 }
 
 function viewFromServer(sum, walls) {
-  const open = (walls.open || []).slice(0, 6).map(w => ({
-    side: w.side === 'ask' ? 'asks' : 'bids',
-    price: w.price,
-    qty: w.bookQuantity,
-    trackedOrders: w.trackedOrders,
-    trackedQty: w.trackedQuantity,
-    coveragePct: w.coveragePct,
-    oldestActiveAt: w.oldestActiveAt
-  }));
+  // Open walls come from the LIVE book (refreshed every few seconds) with the
+  // server's per-order tracking joined on by price. The server snapshot is up to a
+  // minute old, so using it alone hid brand-new walls and used its own threshold.
+  const srv = new Map((walls.open || []).map(w => [
+    priceKey(w.side === 'ask' ? 'asks' : 'bids', w.price), w
+  ]));
+  const liveOk = latestBook && lastMarketOkAt && (Date.now() - lastMarketOkAt) < 20000;
+
+  const levels = liveOk
+    ? ['asks', 'bids'].flatMap(side =>
+      latestBook[side]
+        .filter(l => l.quantity >= WALL_MIN[side])
+        .map(l => ({ side, price: l.price, qty: l.quantity })))
+    : (walls.open || []).map(w => ({
+      side: w.side === 'ask' ? 'asks' : 'bids', price: w.price, qty: w.bookQuantity
+    }));
+
+  levels.sort((a, b) => b.qty - a.qty);
+
+  const open = levels.slice(0, 6).map(l => {
+    const w = srv.get(priceKey(l.side, l.price));
+    const tracked = w && w.trackedOrders > 0;
+
+    return {
+      side: l.side,
+      price: l.price,
+      qty: l.qty,
+      trackedOrders: tracked ? w.trackedOrders : 0,
+      trackedQty: tracked ? w.trackedQuantity : 0,
+      coveragePct: tracked && l.qty > 0
+        ? Math.min(100, Math.round((w.trackedQuantity / l.qty) * 100)) : 0,
+      oldestActiveAt: tracked ? w.oldestActiveAt : null,
+      // no tracked orders: either brand new (not in the server snapshot yet) or
+      // already resting before Yeti began watching. Say which, not a blank card.
+      untracked: tracked ? null : (w ? 'older' : 'new'),
+      trackingSince: walls.open && walls.open[0] ? walls.open[0].trackingSince : null
+    };
+  });
 
   const history = (walls.history || []).slice(0, 8).map(h => ({
     side: h.side === 'ask' ? 'asks' : 'bids',
     price: h.price,
     n: h.ordersObserved,
     orig: h.totalQuantity,
+    largest: h.largestOrder,
     filled: h.filledQuantity,
     cxNoFill: h.cancelledNoFill,
     cxPartial: h.cancelledPartial,
@@ -911,14 +941,21 @@ function viewFromServer(sum, walls) {
 
   return {
     source: 'server',
-    asOf: sum.asOf ?? walls.asOf ?? null,
+    asOf: liveOk ? latestBook.ts : (sum.asOf ?? walls.asOf ?? null),
     open,
     history,
+    historyMeta: {
+      shown: history.length,
+      levels: walls.historyLevels ?? history.length,
+      spanMs: walls.historySpanMs ?? null
+    },
     headline: {
       cancelledNoFill: sum.cancelledNoFill,
+      cancelledNoFillSustained: sum.cancelledNoFillSustained,
+      sustainedMs: sum.sustainedMs,
       cancelledPartial: sum.cancelledPartial,
       cancelledUnverified: sum.cancelledUnverified || 0,
-      openWalls: sum.openWalls,
+      openWalls: liveOk ? levels.length : sum.openWalls,
       ordersTracked: null,
       mid: sum.midPrice,
       spread: sum.spread,
@@ -1061,6 +1098,15 @@ function renderWalls(view) {
     if (w.trackedOrders > 0) {
       lines.push(`Orders Yeti saw here: ${w.trackedOrders} active (${formatQty(w.trackedQty)} SUI still open)`);
       lines.push(`Tracked liquidity coverage: ${w.coveragePct}%`);
+    } else if (w.untracked === 'new') {
+      lines.push('New on the book: appeared since the last server update');
+      lines.push('Age: under a minute');
+    } else if (w.untracked === 'older' && w.trackingSince) {
+      lines.push('Resting since before Yeti started watching');
+      lines.push({
+        ts: w.trackingSince,
+        render: () => `Age unknown: older than ${formatAge(w.trackingSince)}`
+      });
     } else {
       // F-02/F-03: say what's actually happening instead of a bare "0%"
       lines.push('No individual orders from this level seen yet');
@@ -1077,12 +1123,21 @@ function renderWalls(view) {
     addCard(sideLabel(w.side), 'Open', 'wall-active', lines);
   });
 
+  if (view.historyMeta && view.history.length) {
+    const m = view.historyMeta;
+    const note = document.createElement('p');
+    note.className = 'wall-meta';
+    note.textContent = `Top ${m.shown} of ${m.levels} price levels by volume`
+      + (m.spanMs ? ` · cancellations spread over ${Math.max(1, Math.round(m.spanMs / 60000))} min` : '');
+    elements.wallList.appendChild(note);
+  }
+
   view.history.forEach(h => {
     const [label, cls] = historyLabel(h);
 
     const lines = [
       `Price: ${formatPrice(h.price)}`,
-      `Orders observed: ${h.n}`,
+      `Orders observed: ${h.n}${h.largest ? ` (largest ${formatQty(h.largest)} SUI)` : ''}`,
       `Total order quantity: ${formatQty(h.orig)} SUI`,
       `Executed: ${formatQty(h.filled)} SUI`
     ];
@@ -1162,10 +1217,16 @@ function renderHeadline(view) {
   if (elements.trustNote) {
     const unverified = Number(h.cancelledUnverified) || 0;
     const base = 'Wall-sized SUI cancelled unfilled after 10s · last 30 min';
+    const sus = Number(h.cancelledNoFillSustained);
+    const susS = Math.round((Number(h.sustainedMs) || 60000) / 1000);
+    const parts = [base];
 
-    elements.trustNote.textContent = unverified > 0
-      ? `${base} · ${compact(unverified)} SUI unverified`
-      : base;
+    // quote churn (an order replaced every few seconds) inflates the headline;
+    // show how much of it rested long enough to look like a real wall
+    if (Number.isFinite(sus)) parts.push(`${compact(sus)} SUI rested ${susS}s+`);
+    if (unverified > 0) parts.push(`${compact(unverified)} SUI unverified`);
+
+    elements.trustNote.textContent = parts.join(' · ');
   }
 
   if (elements.spreadBps && h.spread != null && h.mid) {
