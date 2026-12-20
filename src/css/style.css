@@ -1,14 +1,13 @@
-@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap');
-
 :root {
   --bg: #E8F0F4;
   --surface: #F8FBFC;
   --ink: #172D40;
-  --muted: #718493;
+  --muted: #546775;
   --accent: #F47B35;
-  --buy: #159765;
-  --sell: #D6535B;
+  --buy: #0C7048;
+  --sell: #B23A44;
   --line: #D6E1E7;
+  --amber: #8A5A0F;   /* was #b7791f hardcoded — 3.16:1 -> 5.13:1 */
 }
 
 * {
@@ -86,7 +85,7 @@ body {
 }
 
 .market-title h1 span {
-  color: #9AABB6;
+  color: #6E7F8A;   /* was #9AABB6 — 2.05:1, failed even the 3:1 large-text rule */
   font-weight: 500;
 }
 
@@ -337,7 +336,17 @@ body {
   background: rgba(244, 123, 53, 0.10);
 }
 
-/* Keep the wall marker from creating an extra grid row */
+/* F-19: the old build made a <span class="wall-tag">WALL</span> and hid it with
+   display:none, so "this level is a wall" was signalled by background tint only
+   — invisible to screen readers, keyboard and colour-blind users. The row now
+   carries a visually-hidden label instead, which fixes the a11y problem without
+   the badge colliding with the amount text in a 37px row.
+
+   If you want the visible badge back, un-hide it here and give the amount a
+   right offset so the two don't overlap:
+     .wall-tag { display: inline; font-size: 8px; font-weight: 700;
+                 color: var(--amber); margin-left: 6px; }
+*/
 
 .wall-tag {
   display: none;
@@ -419,6 +428,9 @@ body {
   gap: 0;
   max-height: 620px;
   overflow-y: auto;
+  /* .sr-only inside these cards is position:absolute; without a positioned
+     ancestor it escapes the scroll clip and stretches the whole document. */
+  position: relative;
   scrollbar-width: thin;
   scrollbar-color: var(--line) transparent;
 }
@@ -438,6 +450,7 @@ body {
 /* Wall cards */
 
 .wall-list > .wall-card {
+  position: relative;
   padding: 16px 0 16px 12px;
   border: 0;
   border-bottom: 1px solid var(--line);
@@ -555,8 +568,21 @@ body {
     min-height: 96px;
   }
 
+  /* F-21: was grid-template-columns:auto auto, so the label wrapped to two
+     lines beside the number. Stack it. */
+  .trust-content {
+    grid-template-columns: minmax(0, 1fr);
+    row-gap: 2px;
+    align-items: start;
+  }
+
   .trust-content strong {
     font-size: 26px;
+    line-height: 1.1;
+  }
+
+  .trust-mascot {
+    align-self: center;
   }
 
   .trust-mascot img {
@@ -623,5 +649,100 @@ body {
   .wall-list {
     max-height: none;
     overflow-y: visible;
+  }
+}
+
+
+/* ============================================================
+   Fixes appended by the audit pass
+   ============================================================ */
+
+/* F-04: connection / staleness banner */
+.status-banner {
+  margin-top: 14px;
+  padding: 10px 14px;
+  border-radius: 8px;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.45;
+  border: 1px solid var(--line);
+  background: #EDF3F6;
+  color: var(--ink);
+}
+
+.status-banner[data-state='stale'] {
+  border-color: #E4C79A;
+  background: #FDF6EC;
+  color: #7C500D;
+}
+
+.status-banner[data-state='dead'] {
+  border-color: #E7B9BD;
+  background: #FDF1F2;
+  color: #A8323D;
+}
+
+/* F-19: spreads read better in bps than in 8 decimals */
+.spread-bps,
+.price-asof {
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.price-asof {
+  display: block;
+  margin-top: 2px;
+  min-height: 14px;
+}
+
+.book-spread {
+  gap: 10px;
+}
+
+.book-spread .spread-bps {
+  margin-left: auto;
+}
+
+/* F-12: memory trim notice + the wall list scroll affordance */
+.wall-more {
+  display: block;
+  padding: 10px 0 0;
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+/* F-22: screen-reader-only helper.
+   NB: `.book-row span { position: relative }` further up has specificity
+   (0,1,1), which beats `.sr-only` (0,1,0) and would turn the hidden label into
+   an in-flow grid cell, breaking the row into two lines. The two-class form
+   below wins: (0,2,0). */
+.sr-only,
+.book-row .sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+.book-row .sr-only {
+  left: 0;
+  top: 0;
+}
+
+/* F-16 / a11y: respect reduced motion */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    transition: none !important;
+    animation: none !important;
   }
 }

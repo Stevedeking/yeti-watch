@@ -1,0 +1,43 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "yeti-watch",
+  "main": "server/src/worker.js",
+  "compatibility_date": "2025-09-01",
+
+  // Your existing `vite build` output. The Worker serves it and adds the
+  // cache-control headers the current deployment is missing (F-14, F-18).
+  "assets": {
+    "directory": "./dist",
+    "binding": "ASSETS",
+    "not_found_handling": "single-page-application"
+  },
+
+  // Server-side wall aggregation. Create it first:
+  //   npx wrangler d1 create yeti-watch
+  // then paste the id below.
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "yeti-watch",
+      "database_id": "PASTE_YOUR_DATABASE_ID_HERE"
+    }
+  ],
+
+  // One ingest per minute, shared by every visitor (was 62 requests/min each).
+  "triggers": {
+    "crons": ["* * * * *"]
+  },
+
+  "vars": {
+    "POOL": "SUI_USDC",
+    "INDEXER": "https://deepbook-indexer.mainnet.mystenlabs.com",
+    "WALL_THRESHOLD": "10000",
+    "MIN_REST_MS": "10000",
+    "WINDOW_MS": "1800000",
+    "MIN_TRACK": "25"
+  },
+
+  "observability": {
+    "enabled": true
+  }
+}

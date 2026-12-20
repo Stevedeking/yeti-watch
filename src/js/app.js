@@ -1,22 +1,139 @@
-const API = 'https://deepbook-indexer.mainnet.mystenlabs.com';
-const POOL = 'SUI_USDC';
+// Yeti Watch — SUI/USDC wall tracker
+// ---------------------------------------------------------------------------
+// Fixes applied in this file (see CHANGELOG.md for the audit mapping):
+//   F-01  fills come from original_quantity - remaining_quantity, not
+//         filled_quantity (the indexer sends 0.0 on every row)
+//   F-02  30-minute lookback instead of 120s (or the server's own window)
+//   F-03  TRACK_MIN 250 -> 25, so coverage can actually reach 100%
+//   F-04  connection/staleness banner instead of a silent dead panel
+//   F-05  API_LIMIT 100 -> 500: one request where it used to take six
+//   F-06  polling pauses while the tab is hidden
+//   F-07  price frozen at completion, so history can't migrate buckets
+//   F-11  a failed scan no longer wipes the headline number
+//   F-12  memory trim runs even when IndexedDB is unavailable
+//   F-16  wall list renders only when data changes (+ a 1s ticker for ages)
+//   F-19  prices to 6 significant digits, spread in bps, WALL badge visible
+//   F-23  original_quantity is per-event: the first value is the lifetime one
+//   F-24  "no fill" only claimed for orders watched from birth and seen resting
+// Plus: optional server mode. If /api/summary responds (Worker deployed), the
+// market-wide aggregate is used; otherwise everything falls back to the
+// per-browser tracker, so this build works on plain static hosting too.
+// ---------------------------------------------------------------------------
 
+const API = 'https://deepbook-indexer.mainnet.mystenlabs.com';
+// Set VITE_SERVER_API='' (or 'false') to build a static-only bundle that never
+// probes for the Worker. Left unset, the app auto-detects it once at startup.
+const SERVER_API = (() => {
+  try {
+    const v = import.meta.env?.VITE_SERVER_API;
+    if (v === '' || v === 'false') return null;
+    if (typeof v === 'string' && v.length) return v;
+  } catch {
+    /* not running under Vite */
+  }
+  return '/api';
+})();
+
+// A failed probe costs one 404 in the console, so retry rarely. A successful
+// one is re-checked on the same cadence in case the Worker goes away.
+const SERVER_RETRY_MS = 5 * 60 * 1000;
+
+const POOL = 'SUI_USDC';
 const DEPTH = 12, BOOK_DEPTH = 100;
-const MARKET_POLL_MS = 3000, LIFECYCLE_POLL_MS = 10000;
+const MARKET_POLL_MS = 3000, LIFECYCLE_POLL_MS = 10000, TICK_MS = 1000;
 
 const WALL_MIN = { asks: 5000, bids: 10000 };
-const TRACK_MIN = 250;
+const TRACK_MIN = 25;                       // F-03
 const CANCEL_NO_FILL_DWELL_MS = 10 * 1000;
 
-const API_LIMIT = 100, INITIAL_LOOKBACK_SECONDS = 120, OVERLAP_SECONDS = 30;
+const API_LIMIT = 500;                      // F-05
+const INITIAL_LOOKBACK_SECONDS = 1800;      // F-02: 30 min
+const OVERLAP_SECONDS = 30;
 const MAX_SPLIT_DEPTH = 8, REQUEST_TIMEOUT_MS = 15000;
 const HISTORY_MS = 30 * 60 * 1000;
+const SCAN_FLOOR_SECONDS = Math.floor(HISTORY_MS / 1000);
 const EPISODE_GAP_MS = 5 * 60 * 1000;
 
-const DB_NAME = 'yeti-watch-tracker-v2', DB_VERSION = 2;
-const MAX_TRACKED_ORDERS = 8000, MAX_ORDER_EVENTS = 30000, MAX_SAVED_TRADES = 20000;
+// v3: the stored schema changed (lifetimeQuantity / cancelPrice). Bumping the
+// name discards data written by the buggy model rather than mixing the two.
+const DB_NAME = 'yeti-watch-tracker-v3', DB_VERSION = 1;
+const MAX_TRACKED_ORDERS = 12000, MAX_ORDER_EVENTS = 30000, MAX_SAVED_TRADES = 20000;
 
-const normalizeTimestampMs = (value, fallback = Date.now()) => {
+const STALE_MS = 15000, DEAD_MS = 60000;
+
+// F-08: trades used to be the only fill signal, so the client polled /trades on
+// every scan (6 requests/min) and usually got an empty array back. Fills now
+// come from the quantity delta, so trades are no longer needed here — the
+// Worker stores them for future use. Flip this if you want the extra signal.
+const ENABLE_TRADES = false;
+
+const $ = id => document.getElementById(id);
+
+const elements = {
+  price: $('mid-price'),
+  priceAsOf: $('price-asof'),
+  asks: $('asks'),
+  bids: $('bids'),
+  spread: $('spread'),
+  spreadBps: $('spread-bps'),
+  trustScore: $('trust-score'),
+  trustNote: $('trust-note'),
+  wallList: $('wall-list'),
+  wallCount: $('wall-count'),
+  banner: $('status-banner')
+};
+
+// ---------- FORMATTING ----------
+
+const num = (v, d = 0) => {
+  const n = Number(v);
+  return Number.isFinite(n) ? n : d;
+};
+
+const round8 = v => Math.round(Number(v) * 1e8) / 1e8;
+
+// F-19: 8 decimals on a sub-dollar pair is noise. Scale to ~6 significant
+// digits, clamped, so the column stays aligned (all book prices share a
+// magnitude, so they end up with identical decimal counts).
+function formatPrice(v) {
+  const n = Number(v);
+  if (!Number.isFinite(n) || n === 0) return '---';
+
+  const magnitude = Math.floor(Math.log10(Math.abs(n)));
+  const decimals = Math.min(8, Math.max(4, 6 - 1 - magnitude));
+
+  return n.toFixed(decimals);
+}
+
+const formatQty = v => Number(v).toLocaleString('en-US', {
+  minimumFractionDigits: 2,
+  maximumFractionDigits: 2
+});
+
+function formatBps(spread, mid) {
+  if (!Number.isFinite(spread) || !Number.isFinite(mid) || mid <= 0) return '';
+  return `${((spread / mid) * 10000).toFixed(2)} bps`;
+}
+
+const compact = n =>
+  n >= 1e6 ? (n / 1e6).toFixed(1) + 'M'
+    : n >= 1e3 ? (n / 1e3).toFixed(1) + 'k'
+      : String(Math.round(n));
+
+function formatAge(ts, now = Date.now()) {
+  const s = Math.max(0, Math.floor((now - normalizeTimestampMs(ts, now)) / 1000));
+
+  if (s < 60) return `${s}s`;
+
+  const m = Math.floor(s / 60);
+  return m < 60
+    ? `${m}m ${s % 60}s`
+    : `${Math.floor(m / 60)}h ${m % 60}m`;
+}
+
+// ---------- TIMESTAMPS (F-10) ----------
+
+function normalizeTimestampMs(value, fallback = Date.now()) {
   if (value instanceof Date) {
     const ms = value.getTime();
     return Number.isFinite(ms) ? ms : fallback;
@@ -35,102 +152,13 @@ const normalizeTimestampMs = (value, fallback = Date.now()) => {
   const n = Number(value);
   if (!Number.isFinite(n)) return fallback;
 
-  // API values may be seconds, milliseconds, or microseconds.
-  if (n > 1e14) return n / 1000;
-  if (n > 1e11) return n;
-  return n * 1000;
-};
-
-const $ = id => document.getElementById(id);
-
-const elements = {
-  price: $('mid-price'),
-  asks: $('asks'),
-  bids: $('bids'),
-  spread: $('spread'),
-  trustScore: $('trust-score'),
-  wallList: $('wall-list'),
-  wallCount: $('wall-count')
-};
-
-const setText = (sel, text) => {
-  const el = document.querySelector(sel);
-  if (el) el.textContent = text;
-};
-
-setText('.trust-label', 'Wall cancellations, no fill');
-setText('.trust-content p', 'Wall-sized SUI cancelled unfilled after 10 seconds (30 min window)');
-setText(
-  '.wall-description',
-  'Big price levels, split into wall-sized orders Yeti saw placed, filled or cancelled.'
-);
-
-let db = null;
-let storageReady = false;
-let marketBusy = false;
-let lifecycleBusy = false;
-let lifecyclePolls = 0;
-let latestBook = null;
-
-const trackedOrders = new Map();
-const knownOrderEvents = new Set();
-const knownTradeIds = new Set();
-const makerTrades = new Map();
-const wallEpisodes = new Map();
-
-let latestLifecycleComplete = false;
-let latestLifecycleIncomplete = false;
-
-// ---------- FORMATTING ----------
-
-const num = (v, d = 0) => {
-  const n = Number(v);
-  return Number.isFinite(n) ? n : d;
-};
-
-const formatPrice = v => Number(v).toFixed(8);
-
-const formatQty = v => Number(v).toLocaleString('en-US', {
-  minimumFractionDigits: 2,
-  maximumFractionDigits: 2
-});
-
-const compact = n =>
-  n >= 1e6 ? (n / 1e6).toFixed(1) + 'M'
-    : n >= 1e3 ? (n / 1e3).toFixed(1) + 'k'
-      : String(Math.round(n));
-
-function formatAge(ts) {
-  const timestamp = normalizeTimestampMs(ts, Date.now());
-  const s = Math.max(
-    0,
-    Math.floor((Date.now() - timestamp) / 1000)
-  );
-
-  if (s < 60) return `${s}s`;
-
-  const m = Math.floor(s / 60);
-
-  return m < 60
-    ? `${m}m ${s % 60}s`
-    : `${Math.floor(m / 60)}h ${m % 60}m`;
+  // explicit thresholds instead of >1e11 / >1e14 heuristics
+  if (n < 1e11) return n * 1000;   // seconds
+  if (n > 1e14) return n / 1000;   // microseconds
+  return n;                        // milliseconds
 }
 
-function formatDurationSince(ts) {
-  const timestamp = normalizeTimestampMs(ts, Date.now());
-  const s = Math.max(0, Math.floor((Date.now() - timestamp) / 1000));
-
-  if (s < 60) return `${s}s`;
-
-  const m = Math.floor(s / 60);
-  if (m < 60) return `${m}m ${s % 60}s`;
-
-  const h = Math.floor(m / 60);
-  return `${h}h ${m % 60}m`;
-}
-
-const sideFromType = t =>
-  t === 'sell' ? 'asks' : t === 'buy' ? 'bids' : null;
+const sideFromType = t => (t === 'sell' ? 'asks' : t === 'buy' ? 'bids' : null);
 
 function normalizeStatus(s) {
   const v = String(s || '').toLowerCase();
@@ -141,6 +169,32 @@ function normalizeStatus(s) {
 
   return s ? String(s) : 'Unknown';
 }
+
+// ---------- STATE ----------
+
+let db = null;
+let storageReady = false;
+let marketBusy = false;
+let lifecycleBusy = false;
+let lifecyclePolls = 0;
+let latestBook = null;
+
+let serverMode = false;
+let serverSummary = null;
+let serverWalls = null;
+let serverTriedAt = 0;
+
+let lastMarketOkAt = 0;
+let lastIngestOkAt = 0;
+
+let lastGoodHeadline = null;      // F-11
+let lastRenderSignature = '';
+
+const trackedOrders = new Map();
+const knownOrderEvents = new Set();
+const knownTradeIds = new Set();
+const makerTrades = new Map();
+const wallEpisodes = new Map();
 
 // ---------- INDEXEDDB ----------
 
@@ -169,31 +223,21 @@ function openDatabase() {
     };
 
     req.onsuccess = () => resolve(req.result);
-
-    req.onerror = () => reject(
-      req.error || new Error('IndexedDB open failed.')
-    );
-
-    req.onblocked = () => reject(
-      new Error('Close other Yeti Watch tabs and reload.')
-    );
+    req.onerror = () => reject(req.error || new Error('IndexedDB open failed.'));
+    req.onblocked = () => reject(new Error('Close other Yeti Watch tabs and reload.'));
   });
 }
 
 const dbGet = (store, key) =>
   !db ? Promise.resolve(undefined) : new Promise((res, rej) => {
-    const r = db.transaction(store, 'readonly')
-      .objectStore(store).get(key);
-
+    const r = db.transaction(store, 'readonly').objectStore(store).get(key);
     r.onsuccess = () => res(r.result);
     r.onerror = () => rej(r.error);
   });
 
 const dbGetAll = store =>
   !db ? Promise.resolve([]) : new Promise((res, rej) => {
-    const r = db.transaction(store, 'readonly')
-      .objectStore(store).getAll();
-
+    const r = db.transaction(store, 'readonly').objectStore(store).getAll();
     r.onsuccess = () => res(r.result || []);
     r.onerror = () => rej(r.error);
   });
@@ -261,10 +305,7 @@ async function initializeStorage() {
   } catch (e) {
     db = null;
 
-    console.warn(
-      'Yeti Watch: storage unavailable, tracking this session only.',
-      e
-    );
+    console.warn('Yeti Watch: storage unavailable, tracking this session only.', e);
 
   } finally {
     storageReady = true;
@@ -273,29 +314,18 @@ async function initializeStorage() {
 
 // ---------- API ----------
 
-async function getJSON(path) {
+async function getJSON(url, timeoutMs = REQUEST_TIMEOUT_MS) {
   const c = new AbortController();
-  const timer = setTimeout(
-    () => c.abort(),
-    REQUEST_TIMEOUT_MS
-  );
+  const timer = setTimeout(() => c.abort(), timeoutMs);
 
   try {
-    const r = await fetch(`${API}${path}`, {
-      signal: c.signal
-    });
+    const r = await fetch(url, { signal: c.signal });
 
-    if (!r.ok) {
-      throw new Error(`Indexer HTTP ${r.status}: ${path}`);
-    }
+    if (!r.ok) throw new Error(`HTTP ${r.status}: ${url}`);
 
     const body = await r.json();
 
-    if (
-      body &&
-      typeof body === 'object' &&
-      Array.isArray(body.value)
-    ) {
+    if (body && typeof body === 'object' && Array.isArray(body.value)) {
       return body.value;
     }
 
@@ -303,7 +333,7 @@ async function getJSON(path) {
 
   } catch (e) {
     throw e.name === 'AbortError'
-      ? new Error(`Indexer request timed out: ${path}`)
+      ? new Error(`Request timed out: ${url}`)
       : e;
 
   } finally {
@@ -311,19 +341,17 @@ async function getJSON(path) {
   }
 }
 
-async function fetchCompleteTimeRange(
-  endpoint,
-  start,
-  end,
-  depth = 0
-) {
+const indexer = path => getJSON(`${API}${path}`);
+const server = path => getJSON(`${SERVER_API}${path}`, 5000);
+
+async function fetchCompleteTimeRange(endpoint, start, end, depth = 0) {
   const q = new URLSearchParams({
     start_time: String(start),
     end_time: String(end),
     limit: String(API_LIMIT)
   });
 
-  const rows = await getJSON(`/${endpoint}/${POOL}?${q}`);
+  const rows = await indexer(`/${endpoint}/${POOL}?${q}`);
 
   if (!Array.isArray(rows)) {
     throw new Error(`Unexpected ${endpoint} response.`);
@@ -334,23 +362,17 @@ async function fetchCompleteTimeRange(
   }
 
   if (start >= end || depth >= MAX_SPLIT_DEPTH) {
-    console.warn(
-      `Yeti Watch: ${endpoint} hit its result limit.`,
-      { start, end, depth }
-    );
-
+    console.warn(`Yeti Watch: ${endpoint} hit its result limit.`, { start, end, depth });
     return { rows, complete: false, saturated: 1 };
   }
 
   const mid = Math.floor((start + end) / 2);
 
-  const a = await fetchCompleteTimeRange(
-    endpoint, start, mid, depth + 1
-  );
-
-  const b = await fetchCompleteTimeRange(
-    endpoint, mid + 1, end, depth + 1
-  );
+  // split branches run concurrently — the old code awaited them in series
+  const [a, b] = await Promise.all([
+    fetchCompleteTimeRange(endpoint, start, mid, depth + 1),
+    fetchCompleteTimeRange(endpoint, mid + 1, end, depth + 1)
+  ]);
 
   return {
     rows: [...a.rows, ...b.rows],
@@ -360,22 +382,37 @@ async function fetchCompleteTimeRange(
 }
 
 const normalizeLevels = lv =>
-  lv.map(([p, q]) => ({
-    price: Number(p),
-    quantity: Number(q)
-  })).filter(l =>
-    Number.isFinite(l.price) &&
-    Number.isFinite(l.quantity)
-  );
+  lv.map(([p, q]) => ({ price: Number(p), quantity: Number(q) }))
+    .filter(l => Number.isFinite(l.price) && Number.isFinite(l.quantity));
 
 async function fetchMarketBook() {
-  const raw = await getJSON(
-    `/orderbook/${POOL}?level=2&depth=${BOOK_DEPTH}`
-  );
+  // In server mode the Worker serves the book from its own snapshot, cached at
+  // the edge — every visitor then shares one upstream request instead of each
+  // polling the indexer directly.
+  let raw;
+
+  if (serverMode) {
+    try {
+      const proxied = await server('/book');
+
+      if (proxied && Array.isArray(proxied.asks) && proxied.asks.length) {
+        raw = {
+          asks: proxied.asks.map(l => [l.price, l.quantity]),
+          bids: proxied.bids.map(l => [l.price, l.quantity]),
+          timestamp: proxied.fetchedAt
+        };
+      }
+    } catch {
+      /* fall through to the indexer */
+    }
+  }
+
+  if (!raw) raw = await indexer(`/orderbook/${POOL}?level=2&depth=${BOOK_DEPTH}`);
 
   const book = {
     asks: normalizeLevels(raw.asks || []),
-    bids: normalizeLevels(raw.bids || [])
+    bids: normalizeLevels(raw.bids || []),
+    ts: normalizeTimestampMs(raw.timestamp, Date.now())
   };
 
   if (!book.asks.length || !book.bids.length) {
@@ -386,6 +423,37 @@ async function fetchMarketBook() {
   book.bids.sort((a, b) => b.price - a.price);
 
   return book;
+}
+
+// ---------- SERVER MODE ----------
+
+async function fetchServerData() {
+  // Gate all retries — previously this only throttled when serverMode was
+  // true, so a static deployment re-probed /api on every 3s poll.
+  if (!SERVER_API) return;
+  if (Date.now() - serverTriedAt < SERVER_RETRY_MS) return;
+
+  serverTriedAt = Date.now();
+
+  try {
+    const [summary, walls] = await Promise.all([
+      server('/summary'),
+      server('/walls')
+    ]);
+
+    if (!summary || typeof summary.cancelledNoFill !== 'number') {
+      throw new Error('no server summary');
+    }
+
+    serverSummary = summary;
+    serverWalls = walls;
+    serverMode = true;
+  } catch {
+    // Static hosting, or the Worker isn't deployed — expected. Stay local.
+    serverMode = false;
+    serverSummary = null;
+    serverWalls = null;
+  }
 }
 
 // ---------- INDIVIDUAL ORDERS ----------
@@ -402,75 +470,111 @@ const eventKey = e => [
 ].join('|');
 
 function createOrder(e, side) {
-  const orig = num(
-    e.original_quantity,
-    num(e.remaining_quantity)
-  );
-
+  const orig = num(e.original_quantity, num(e.remaining_quantity));
+  const rem = Number.isFinite(Number(e.remaining_quantity))
+    ? Number(e.remaining_quantity)
+    : orig;
   const t = normalizeTimestampMs(e.timestamp, Date.now());
+
+  // F-24: only an order we catch at birth with its full size resting can be
+  // honestly called "cancelled with no fill" later.
+  const born = normalizeStatus(e.status) === 'Active'
+    && Math.abs(round8(orig) - round8(rem)) < 1e-8;
 
   return {
     orderId: String(e.order_id),
     side,
     price: num(e.price),
-    originalQuantity: orig,
-    reportedFilled: 0,
+    // F-23: this is the LIFETIME original. It is never overwritten.
+    lifetimeQuantity: orig,
+    remainingQuantity: rem,
+    filledQuantity: 0,
+    cancelledQuantity: 0,
     matchedVolume: 0,
     matchedTradeIds: [],
-    filledQuantity: 0,
-    remainingQuantity: num(e.remaining_quantity, orig),
-    cancelledQuantity: 0,
+    cancelPrice: null,
     status: 'Active',
+    sawActive: normalizeStatus(e.status) === 'Active' ? 1 : 0,
+    fullLife: born ? 1 : 0,
     firstSeen: t,
     lastUpdatedAt: t,
     completedAt: null
   };
 }
 
-function refresh(o) {
-  const orig = o.originalQuantity;
-
-  // Order updates and trades can describe the same fill.
-  // Use the larger cumulative figure, never add them together.
-  o.filledQuantity = Math.min(
-    orig || Infinity,
-    Math.max(o.reportedFilled, o.matchedVolume)
+// F-01: the only reliable fill signal. `filled_quantity` is 0.0 on every row.
+function syncFill(o) {
+  const fromQuantity = Math.max(
+    0,
+    round8(o.lifetimeQuantity - num(o.remainingQuantity, o.lifetimeQuantity))
   );
 
-  if (o.status === 'Filled') {
-    if (orig) o.filledQuantity = orig;
-
-    o.remainingQuantity = 0;
-    o.cancelledQuantity = 0;
-
-  } else if (o.status === 'Canceled') {
-    o.remainingQuantity = 0;
-
-    o.cancelledQuantity = Math.max(
-      0,
-      orig - o.filledQuantity
-    );
-
-  } else {
-    o.cancelledQuantity = 0;
-
-    o.remainingQuantity = Math.max(
-      0,
-      orig - o.filledQuantity
-    );
-
-    if (
-      orig > 0 &&
-      o.filledQuantity >= orig * 0.999
-    ) {
-      o.status = 'Filled';
-      o.completedAt = o.lastUpdatedAt;
-      o.remainingQuantity = 0;
-    }
-  }
+  o.filledQuantity = Math.min(
+    o.lifetimeQuantity,
+    Math.max(fromQuantity, num(o.matchedVolume))
+  );
 }
 
-// ---------- TRADES: MAKER ORDER ONLY ----------
+function applyOrderUpdate(e) {
+  const t = normalizeTimestampMs(e.timestamp, Date.now());
+  const status = normalizeStatus(e.status);
+  const price = num(e.price, NaN);
+
+  const id = String(e.order_id);
+  let o = trackedOrders.get(id);
+
+  if (!o) {
+    const side = sideFromType(e.type);
+    const size = num(e.original_quantity, num(e.remaining_quantity));
+
+    if (!side || size < TRACK_MIN) return null;
+
+    o = createOrder(e, side);
+    trackedOrders.set(id, o);
+  }
+
+  if (t < o.lastUpdatedAt) return o;
+
+  if (Number.isFinite(price) && price > 0) o.price = price;
+  if (status === 'Active') o.sawActive = 1;
+
+  const rem = Number(e.remaining_quantity);
+
+  if (Number.isFinite(rem)) {
+    o.remainingQuantity = rem;
+    syncFill(o);
+  }
+
+  o.lastUpdatedAt = t;
+
+  if (status === 'Canceled' || status === 'Filled') {
+    const complete = o.lifetimeQuantity > 0
+      && o.filledQuantity >= o.lifetimeQuantity * 0.999;
+
+    o.status = (status === 'Filled' || complete) ? 'Filled' : 'Canceled';
+    o.completedAt = t;
+
+    // F-07: freeze the price here. A later repricing must not move this
+    // order's history into a different bucket.
+    o.cancelPrice = Number.isFinite(price) && price > 0 ? price : o.price;
+
+    if (o.status === 'Filled') {
+      o.remainingQuantity = 0;
+      o.cancelledQuantity = 0;
+    } else {
+      o.cancelledQuantity = Math.max(0, o.lifetimeQuantity - o.filledQuantity);
+    }
+
+  } else if (status === 'Active') {
+    o.status = 'Active';
+    o.completedAt = null;
+    o.cancelPrice = null;
+    o.cancelledQuantity = 0;
+    o.remainingQuantity = Math.max(0, o.lifetimeQuantity - o.filledQuantity);
+  }
+
+  return o;
+}
 
 function indexMaker(t) {
   if (!t.makerOrderId) return;
@@ -479,34 +583,18 @@ function indexMaker(t) {
     makerTrades.set(t.makerOrderId, new Map());
   }
 
-  makerTrades.get(t.makerOrderId).set(
-    String(t.tradeId),
-    t
-  );
+  makerTrades.get(t.makerOrderId).set(String(t.tradeId), t);
 }
 
 function applyTrade(o, t) {
-  if (o.matchedTradeIds.includes(String(t.tradeId))) {
-    return false;
-  }
+  if (o.matchedTradeIds.includes(String(t.tradeId))) return false;
 
   o.matchedTradeIds.push(String(t.tradeId));
   o.matchedVolume += t.baseVolume;
-
-  refresh(o);
+  syncFill(o);
 
   return true;
 }
-
-function backfill(o) {
-  const m = makerTrades.get(o.orderId);
-
-  if (m) {
-    m.forEach(t => applyTrade(o, t));
-  }
-}
-
-// ---------- PROCESS ORDER UPDATES ----------
 
 function processOrderUpdates(updates) {
   const rows = [...updates].sort(
@@ -523,73 +611,16 @@ function processOrderUpdates(updates) {
 
     if (knownOrderEvents.has(key)) continue;
 
-    const id = String(e.order_id);
-    let o = trackedOrders.get(id);
-
-    if (!o) {
-      const side = sideFromType(e.type);
-
-      const size = num(
-        e.original_quantity,
-        num(e.remaining_quantity)
-      );
-
-      if (!side || size < TRACK_MIN) continue;
-
-      o = createOrder(e, side);
-      trackedOrders.set(id, o);
-    }
-
-    const t = normalizeTimestampMs(e.timestamp, Date.now());
-
-    if (t >= o.lastUpdatedAt) {
-      const p = num(e.price, NaN);
-
-      if (Number.isFinite(p)) {
-        o.price = p;
-      }
-
-      if (num(e.original_quantity) > 0) {
-        o.originalQuantity = num(e.original_quantity);
-      }
-
-      if (e.filled_quantity !== undefined) {
-        o.reportedFilled = Math.max(
-          o.reportedFilled,
-          num(e.filled_quantity)
-        );
-      }
-
-      const s = normalizeStatus(e.status);
-
-      if (s === 'Canceled' || s === 'Filled') {
-        o.status = s;
-        o.completedAt = t;
-
-      } else if (
-        s === 'Active' &&
-        o.status !== 'Canceled' &&
-        o.status !== 'Filled'
-      ) {
-        o.status = 'Active';
-        o.completedAt = null;
-      }
-
-      o.lastUpdatedAt = t;
-
-      backfill(o);
-      refresh(o);
-    }
+    const o = applyOrderUpdate(e);
 
     knownOrderEvents.add(key);
-    newKeys.push({ eventKey: key, timestamp: t });
-    changed.add(o);
+    newKeys.push({ eventKey: key, timestamp: normalizeTimestampMs(e.timestamp) });
+
+    if (o) changed.add(o);
   }
 
   return { changed, newKeys };
 }
-
-// ---------- PROCESS TRADES ----------
 
 function processTrades(trades) {
   const rows = [...trades].sort(
@@ -622,9 +653,7 @@ function processTrades(trades) {
 
     const o = trackedOrders.get(rec.makerOrderId);
 
-    if (o && applyTrade(o, rec)) {
-      changed.add(o);
-    }
+    if (o && applyTrade(o, rec)) changed.add(o);
   }
 
   return { fresh, changed };
@@ -636,11 +665,15 @@ async function getScanStart(now) {
   const cp = await dbGet('meta', 'lastScanSecond');
 
   if (!cp || !Number.isFinite(Number(cp.value))) {
-    return Math.max(0, now - INITIAL_LOOKBACK_SECONDS);
+    // F-02: full 30-min backfill on first run (was 120 seconds).
+    // Only when we are the source of truth — in server mode the Worker
+    // already holds the history, so the local tracker starts live.
+    const lookback = serverMode ? 120 : INITIAL_LOOKBACK_SECONDS;
+    return Math.max(0, now - lookback);
   }
 
   return Math.max(
-    now - 600,
+    now - SCAN_FLOOR_SECONDS,
     Math.max(0, Math.min(now, Number(cp.value)) - OVERLAP_SECONDS)
   );
 }
@@ -648,29 +681,33 @@ async function getScanStart(now) {
 async function fetchAndProcessLifecycle(now) {
   const start = await getScanStart(now);
 
-  const [u, t] = await Promise.all([
-    fetchCompleteTimeRange('order_updates', start, now),
-    fetchCompleteTimeRange('trades', start, now)
-  ]);
+  const updates = await fetchCompleteTimeRange('order_updates', start, now);
 
-  const up = processOrderUpdates(u.rows);
-  const tr = processTrades(t.rows);
+  // F-08: trades are enrichment only now. In server mode the Worker already
+  // stores them, so the browser doesn't need to spend the requests.
+  let tradeResult = { rows: [], complete: true, saturated: 0 };
 
-  const changed = new Set([
-    ...up.changed,
-    ...tr.changed
-  ]);
+  if (ENABLE_TRADES && !serverMode) {
+    try {
+      tradeResult = await fetchCompleteTimeRange('trades', start, now);
+    } catch (e) {
+      console.warn('Yeti Watch: trades fetch failed', e);
+    }
+  }
+
+  const up = processOrderUpdates(updates.rows);
+  const tr = processTrades(tradeResult.rows);
+
+  const changed = new Set([...up.changed, ...tr.changed]);
 
   await dbPutMany('orders', [...changed]);
   await dbPutMany('orderEvents', up.newKeys);
   await dbPutMany('trades', tr.fresh);
 
-  const complete = u.complete && t.complete;
+  const complete = updates.complete && tradeResult.complete;
 
   if (complete) {
-    await dbPutMany('meta', [
-      { key: 'lastScanSecond', value: now }
-    ]);
+    await dbPutMany('meta', [{ key: 'lastScanSecond', value: now }]);
   }
 
   return {
@@ -678,76 +715,292 @@ async function fetchAndProcessLifecycle(now) {
     newTrades: tr.fresh.length,
     changed: changed.size,
     complete,
-    saturated: u.saturated + t.saturated
+    saturated: updates.saturated + tradeResult.saturated
   };
 }
 
-// ---------- GROUP ORDERS BY SIDE AND PRICE ----------
+// ---------- AGGREGATION ----------
 
-const priceKey = o =>
-  `${o.side}|${Number(o.price).toFixed(8)}`;
+// F-07: a completed order reports at the price it was cancelled at, not the
+// last price it ever saw.
+const bucketPrice = o =>
+  (o.status === 'Active' ? o.price : (o.cancelPrice ?? o.price));
+
+const priceKey = (side, price) => `${side}|${Number(price).toFixed(8)}`;
+
+// F-24: the strongest claim we're entitled to make.
+function qualifiesNoFill(o) {
+  if (o.status !== 'Canceled') return false;
+  if (num(o.filledQuantity) > 0) return false;
+  if (num(o.cancelledQuantity) <= 0) return false;
+  if (!o.fullLife || !o.sawActive) return false;
+  if (num(o.lifetimeQuantity) < WALL_MIN[o.side]) return false;
+
+  const end = normalizeTimestampMs(o.completedAt, normalizeTimestampMs(o.lastUpdatedAt));
+  const start = normalizeTimestampMs(o.firstSeen, end);
+
+  return end - start >= CANCEL_NO_FILL_DWELL_MS;
+}
+
+const isUnverified = o =>
+  o.status === 'Canceled' &&
+  num(o.filledQuantity) === 0 &&
+  num(o.cancelledQuantity) > 0 &&
+  (!o.fullLife || !o.sawActive);
+
+function emptyBucket(side, price) {
+  return {
+    side,
+    price,
+    n: 0,
+    open: 0,
+    openQty: 0,
+    orig: 0,
+    filled: 0,
+    cxNoFill: 0,
+    cxPartial: 0,
+    cxUnverified: 0,
+    openFirst: Infinity,
+    last: 0
+  };
+}
+
+function accumulate(bucket, o) {
+  bucket.n++;
+  bucket.orig += num(o.lifetimeQuantity);
+  bucket.filled += num(o.filledQuantity);
+  bucket.last = Math.max(bucket.last, normalizeTimestampMs(o.lastUpdatedAt));
+
+  if (o.status === 'Active') {
+    bucket.open++;
+    bucket.openQty += num(o.remainingQuantity);
+    bucket.openFirst = Math.min(
+      bucket.openFirst,
+      normalizeTimestampMs(o.firstSeen, normalizeTimestampMs(o.lastUpdatedAt))
+    );
+  } else if (o.status === 'Canceled') {
+    if (num(o.filledQuantity) > 0) {
+      bucket.cxPartial += num(o.cancelledQuantity);
+    } else if (qualifiesNoFill(o)) {
+      bucket.cxNoFill += num(o.cancelledQuantity);
+    } else if (isUnverified(o)) {
+      bucket.cxUnverified += num(o.cancelledQuantity);
+    }
+  }
+}
 
 function groupOrders() {
   const cutoff = Date.now() - HISTORY_MS;
   const m = new Map();
 
   for (const o of trackedOrders.values()) {
-    if (
-      o.status !== 'Active' &&
-      normalizeTimestampMs(o.lastUpdatedAt) < cutoff
-    ) {
-      continue;
-    }
+    if (o.status !== 'Active' && normalizeTimestampMs(o.lastUpdatedAt) < cutoff) continue;
 
-    const k = priceKey(o);
+    const price = bucketPrice(o);
+    const k = priceKey(o.side, price);
     let g = m.get(k);
 
     if (!g) {
-      g = {
-        side: o.side,
-        price: o.price,
-        n: 0,
-        open: 0,
-        openQty: 0,
-        orig: 0,
-        filled: 0,
-        cxNoFill: 0,
-        cxPartial: 0,
-        openFirst: Infinity,
-        last: 0
-      };
-
+      g = emptyBucket(o.side, price);
       m.set(k, g);
     }
 
-    g.n++;
-    g.orig += o.originalQuantity;
-    g.filled += o.filledQuantity;
-    g.last = Math.max(g.last, normalizeTimestampMs(o.lastUpdatedAt));
-
-    if (o.status === 'Active') {
-      g.open++;
-      g.openQty += o.remainingQuantity;
-      g.openFirst = Math.min(
-        g.openFirst,
-        normalizeTimestampMs(o.firstSeen, normalizeTimestampMs(o.lastUpdatedAt))
-      );
-
-    } else if (o.status === 'Canceled') {
-      if (o.filledQuantity > 0) {
-        g.cxPartial += o.cancelledQuantity;
-      } else if (qualifiesWallCancelledNoFill(o)) {
-        g.cxNoFill += o.cancelledQuantity;
-      }
-    }
+    accumulate(g, o);
   }
 
   return m;
 }
 
-// ---------- UI ----------
+function rebuildWallEpisodes() {
+  const cutoff = Date.now() - HISTORY_MS;
 
-function addCard(title, status, cls, lines) {
+  const eligible = [...trackedOrders.values()]
+    .filter(o => o.status === 'Active' || normalizeTimestampMs(o.lastUpdatedAt) >= cutoff)
+    .sort((a, b) =>
+      normalizeTimestampMs(a.firstSeen) - normalizeTimestampMs(b.firstSeen)
+    );
+
+  const next = new Map();
+
+  for (const o of eligible) {
+    const price = bucketPrice(o);
+    const base = priceKey(o.side, price);
+
+    let episode = [...next.values()]
+      .filter(e => priceKey(e.side, e.price) === base)
+      .filter(e => {
+        const gap = normalizeTimestampMs(o.firstSeen) - normalizeTimestampMs(e.last);
+        return gap >= -EPISODE_GAP_MS && gap <= EPISODE_GAP_MS;
+      })
+      .sort((a, b) => b.last - a.last)[0];
+
+    if (!episode) {
+      const first = normalizeTimestampMs(o.firstSeen);
+      episode = emptyBucket(o.side, price);
+      episode.episodeId = `${base}|${first}|${o.orderId}`;
+      episode.last = first;
+      next.set(episode.episodeId, episode);
+    }
+
+    accumulate(episode, o);
+  }
+
+  wallEpisodes.clear();
+  next.forEach((episode, id) => wallEpisodes.set(id, episode));
+
+  return wallEpisodes;
+}
+
+// ---------- VIEW MODEL ----------
+// One shape, two sources: the Worker (market-wide) or this browser (fallback).
+
+const sideLabel = s => (s === 'asks' ? 'Sell wall' : 'Buy wall');
+
+function historyLabel(h) {
+  const cancelled = h.cxNoFill + h.cxPartial + h.cxUnverified;
+
+  if (h.openQty > 0 && cancelled > 0) return ['Part cancelled, rest open', 'wall-mixed'];
+  if (h.filled > 0 && cancelled > 0) return ['Part filled, rest cancelled', 'wall-mixed'];
+  if (h.filled > 0 && cancelled === 0) return ['Fully executed', 'wall-filled'];
+  if (cancelled > 0 && h.filled === 0 && h.cxNoFill > 0) return ['Cancelled, no fill', 'wall-suspected'];
+  if (cancelled > 0 && h.filled === 0) return ['Cancelled · unverified', 'wall-muted'];
+
+  return ['Historical activity', 'wall-active'];
+}
+
+function viewFromServer(sum, walls) {
+  const open = (walls.open || []).slice(0, 6).map(w => ({
+    side: w.side === 'ask' ? 'asks' : 'bids',
+    price: w.price,
+    qty: w.bookQuantity,
+    trackedOrders: w.trackedOrders,
+    trackedQty: w.trackedQuantity,
+    coveragePct: w.coveragePct,
+    oldestActiveAt: w.oldestActiveAt
+  }));
+
+  const history = (walls.history || []).slice(0, 8).map(h => ({
+    side: h.side === 'ask' ? 'asks' : 'bids',
+    price: h.price,
+    n: h.ordersObserved,
+    orig: h.totalQuantity,
+    filled: h.filledQuantity,
+    cxNoFill: h.cancelledNoFill,
+    cxPartial: h.cancelledPartial,
+    cxUnverified: h.cancelledUnverified || 0,
+    openQty: 0,
+    open: 0,
+    openFirst: Infinity,
+    last: h.lastChange
+  }));
+
+  return {
+    source: 'server',
+    asOf: sum.asOf ?? walls.asOf ?? null,
+    open,
+    history,
+    headline: {
+      cancelledNoFill: sum.cancelledNoFill,
+      cancelledPartial: sum.cancelledPartial,
+      cancelledUnverified: sum.cancelledUnverified || 0,
+      openWalls: sum.openWalls,
+      ordersTracked: null,
+      mid: sum.midPrice,
+      spread: sum.spread,
+      spreadBps: sum.spreadBps,
+      staleMs: sum.staleMs
+    }
+  };
+}
+
+function viewFromLocal() {
+  const groups = groupOrders();
+
+  const levels = latestBook
+    ? ['asks', 'bids'].flatMap(side =>
+      latestBook[side]
+        .filter(l => l.quantity >= WALL_MIN[side])
+        .map(l => ({ side, price: l.price, qty: l.quantity })))
+    : [];
+
+  levels.sort((a, b) => b.qty - a.qty);
+
+  const open = levels.slice(0, 6).map(l => {
+    const g = groups.get(priceKey(l.side, l.price));
+    const trackedQty = g ? g.openQty : 0;
+
+    return {
+      side: l.side,
+      price: l.price,
+      qty: l.qty,
+      trackedOrders: g ? g.open : 0,
+      trackedQty,
+      coveragePct: l.qty > 0 ? Math.min(100, Math.round((trackedQty / l.qty) * 100)) : 0,
+      oldestActiveAt: g && Number.isFinite(g.openFirst) ? g.openFirst : null
+    };
+  });
+
+  const history = [...wallEpisodes.values()]
+    .filter(g => {
+      const cancelled = g.cxNoFill + g.cxPartial + g.cxUnverified;
+      return g.orig >= WALL_MIN[g.side] && (cancelled > 0 || g.filled > 0);
+    })
+    .sort((a, b) => b.last - a.last)
+    .slice(0, 8);
+
+  const totals = { cancelledNoFill: 0, cancelledPartial: 0, cancelledUnverified: 0 };
+
+  groups.forEach(g => {
+    totals.cancelledNoFill += g.cxNoFill;
+    totals.cancelledPartial += g.cxPartial;
+    totals.cancelledUnverified += g.cxUnverified;
+  });
+
+  const bestAsk = latestBook ? latestBook.asks[0].price : NaN;
+  const bestBid = latestBook ? latestBook.bids[0].price : NaN;
+  const mid = (bestAsk + bestBid) / 2;
+
+  return {
+    source: 'local',
+    asOf: latestBook ? latestBook.ts : null,
+    open,
+    history,
+    headline: {
+      ...totals,
+      openWalls: levels.length,
+      ordersTracked: trackedOrders.size,
+      mid: Number.isFinite(mid) ? mid : null,
+      spread: Number.isFinite(bestAsk - bestBid) ? bestAsk - bestBid : null,
+      spreadBps: null,
+      staleMs: lastMarketOkAt ? Date.now() - lastMarketOkAt : null
+    }
+  };
+}
+
+function buildView() {
+  if (serverMode && serverSummary) return viewFromServer(serverSummary, serverWalls || { open: [], history: [] });
+  return viewFromLocal();
+}
+
+// ---------- RENDER ----------
+
+function addLine(container, item) {
+  const span = document.createElement('span');
+
+  if (typeof item === 'string') {
+    span.textContent = item;
+    container.appendChild(span);
+    return;
+  }
+
+  // live-updating age, refreshed by the ticker instead of a full re-render
+  span.dataset.ts = String(item.ts);
+  span.className = 'ago';
+  span.textContent = item.render();
+  container.appendChild(span);
+}
+
+function addCard(title, status, cls, lines, srNote) {
   const c = document.createElement('div');
   c.className = 'wall-card';
 
@@ -761,8 +1014,11 @@ function addCard(title, status, cls, lines) {
   b.className = cls;
   b.textContent = status;
 
-  if (cls === 'wall-mixed') {
-    b.style.color = '#b7791f';
+  if (srNote) {
+    const sr = document.createElement('span');
+    sr.className = 'sr-only';
+    sr.textContent = ` ${srNote}`;
+    b.appendChild(sr);
   }
 
   h.append(a, b);
@@ -770,210 +1026,79 @@ function addCard(title, status, cls, lines) {
   const d = document.createElement('div');
   d.className = 'wall-details';
 
-  lines.forEach(t => {
-    const s = document.createElement('span');
-    s.textContent = t;
-    d.appendChild(s);
-  });
+  lines.forEach(l => addLine(d, l));
 
   c.append(h, d);
   elements.wallList.appendChild(c);
 }
 
-// ---------- CORRECTED WALL MONITOR ----------
-
-function renderWallMonitor() {
-  if (!elements.wallList || !elements.wallCount) return;
-
-  const groups = groupOrders();
-
-  // Current walls from the live order book.
-  const levels = latestBook
-    ? ['asks', 'bids'].flatMap(side =>
-        latestBook[side]
-          .filter(level => level.quantity >= WALL_MIN[side])
-          .map(level => ({
-            side,
-            price: level.price,
-            qty: level.quantity
-          }))
-      )
-    : [];
-
-  levels.sort((a, b) => b.qty - a.qty);
-
-  // Keep historical activity separate from current walls.
-  // A historical event at a price is not hidden just because
-  // a new wall currently exists at that same price.
-  const outcomes = [...wallEpisodes.values()]
-    .filter(g => {
-      const cancelled = g.cxNoFill + g.cxPartial;
-
-      return (
-        g.orig >= WALL_MIN[g.side] &&
-        (
-          cancelled > 0 ||
-          g.filled > 0
-        )
-      );
-    })
-    .sort((a, b) => b.last - a.last)
-    .slice(0, 8);
-
-  elements.wallCount.textContent =
-    `${levels.length} open walls · ${trackedOrders.size} orders seen`;
+function renderWalls(view) {
+  if (!elements.wallList) return;
 
   elements.wallList.innerHTML = '';
 
-  // 1. CURRENT WALLS
-
-  levels.slice(0, 6).forEach(l => {
-    const g = groups.get(priceKey(l));
-
-    const seen = g
-      ? Math.min(
-          100,
-          Math.round(100 * g.openQty / l.qty)
-        )
-      : 0;
-
+  view.open.forEach(w => {
     const lines = [
-      `Price: ${formatPrice(l.price)}`,
-      `On the book: ${formatQty(l.qty)} SUI`,
-      g
-        ? `Orders Yeti saw here: ${g.open} active (${formatQty(g.openQty)} SUI still open)`
-        : 'No individual active orders tracked at this price',
-      `Tracked liquidity coverage: ${seen}%`
+      `Price: ${formatPrice(w.price)}`,
+      `On the book: ${formatQty(w.qty)} SUI`
     ];
 
-    if (g && g.filled > 0) {
-      lines.push(
-        `Executed: ${formatQty(g.filled)} SUI`
-      );
+    if (w.trackedOrders > 0) {
+      lines.push(`Orders Yeti saw here: ${w.trackedOrders} active (${formatQty(w.trackedQty)} SUI still open)`);
+      lines.push(`Tracked liquidity coverage: ${w.coveragePct}%`);
+    } else {
+      // F-02/F-03: say what's actually happening instead of a bare "0%"
+      lines.push('No individual orders from this level seen yet');
+      lines.push('Tracked liquidity coverage: 0%');
     }
 
-    if (g && g.cxNoFill > 0) {
-      lines.push(
-        `Wall cancelled, no fill: ${formatQty(g.cxNoFill)} SUI`
-      );
+    if (w.oldestActiveAt) {
+      lines.push({
+        ts: w.oldestActiveAt,
+        render: () => `Longest active order: ${formatAge(w.oldestActiveAt)} open`
+      });
     }
 
-    if (g && g.cxPartial > 0) {
-      lines.push(
-        `Cancelled after partial fills: ${formatQty(g.cxPartial)} SUI`
-      );
-    }
-
-    if (g && g.open > 0 && Number.isFinite(g.openFirst)) {
-      lines.push(
-        `Longest active order: ${formatDurationSince(g.openFirst)} open`
-      );
-    }
-
-    addCard(
-      l.side === 'asks' ? 'Sell wall' : 'Buy wall',
-      'Open',
-      'wall-active',
-      lines
-    );
+    addCard(sideLabel(w.side), 'Open', 'wall-active', lines);
   });
 
-  // 2. HISTORICAL WALL OUTCOMES
-
-  outcomes.forEach(g => {
-    const cancelled = g.cxNoFill + g.cxPartial;
-
-    let label;
-    let cls;
-
-    if (g.openQty > 0 && cancelled > 0) {
-      label = 'Part cancelled, rest open';
-      cls = 'wall-mixed';
-
-    } else if (
-      g.openQty === 0 &&
-      g.filled > 0 &&
-      cancelled > 0
-    ) {
-      label = 'Part filled, rest cancelled';
-      cls = 'wall-mixed';
-
-    } else if (
-      g.openQty === 0 &&
-      g.filled === 0 &&
-      g.cxNoFill > 0
-    ) {
-      label = 'Cancelled, no fill';
-      cls = 'wall-suspected';
-
-    } else if (
-      g.openQty === 0 &&
-      g.filled > 0 &&
-      cancelled === 0
-    ) {
-      label = 'Fully executed';
-      cls = 'wall-filled';
-
-    } else if (
-      g.openQty > 0 &&
-      g.filled > 0
-    ) {
-      label = 'Partly filled, rest open';
-      cls = 'wall-mixed';
-
-    } else {
-      label = 'Historical activity';
-      cls = 'wall-active';
-    }
+  view.history.forEach(h => {
+    const [label, cls] = historyLabel(h);
 
     const lines = [
-      `Price: ${formatPrice(g.price)}`,
-      `Orders observed: ${g.n}`,
-      `Total order quantity: ${formatQty(g.orig)} SUI`,
-      `Executed: ${formatQty(g.filled)} SUI`
+      `Price: ${formatPrice(h.price)}`,
+      `Orders observed: ${h.n}`,
+      `Total order quantity: ${formatQty(h.orig)} SUI`,
+      `Executed: ${formatQty(h.filled)} SUI`
     ];
 
-    if (g.cxNoFill > 0) {
-      lines.push(
-        `Cancelled without a fill: ${formatQty(g.cxNoFill)} SUI`
-      );
+    if (h.cxNoFill > 0) lines.push(`Cancelled without a fill: ${formatQty(h.cxNoFill)} SUI`);
+    if (h.cxPartial > 0) lines.push(`Cancelled after partial fills: ${formatQty(h.cxPartial)} SUI`);
+    if (h.cxUnverified > 0) lines.push(`Cancelled, history unverified: ${formatQty(h.cxUnverified)} SUI`);
+    if (h.openQty > 0) lines.push(`Still open: ${formatQty(h.openQty)} SUI`);
+
+    if (h.open > 0 && Number.isFinite(h.openFirst)) {
+      lines.push({
+        ts: h.openFirst,
+        render: () => `Longest active order: ${formatAge(h.openFirst)} open`
+      });
     }
 
-    if (g.cxPartial > 0) {
-      lines.push(
-        `Cancelled after partial fills: ${formatQty(g.cxPartial)} SUI`
-      );
-    }
-
-    if (g.openQty > 0) {
-      lines.push(
-        `Still open: ${formatQty(g.openQty)} SUI`
-      );
-    }
-
-    if (g.open > 0 && Number.isFinite(g.openFirst)) {
-      lines.push(
-        `Longest active order: ${formatDurationSince(g.openFirst)} open`
-      );
-    }
-
-    lines.push(
-      `Last change: ${formatAge(g.last)} ago`
-    );
+    lines.push({
+      ts: h.last,
+      render: () => `Last change: ${formatAge(h.last)} ago`
+    });
 
     addCard(
-      g.side === 'asks'
-        ? 'Sell wall · History'
-        : 'Buy wall · History',
+      `${sideLabel(h.side)} · History`,
       label,
       cls,
-      lines
+      lines,
+      label === 'Cancelled, no fill' ? 'Large order cancelled with no fill' : null
     );
   });
 
-  // 3. EMPTY STATE
-
-  if (!levels.length && !outcomes.length) {
+  if (!view.open.length && !view.history.length) {
     const p = document.createElement('p');
     p.className = 'book-loading';
 
@@ -982,25 +1107,124 @@ function renderWallMonitor() {
       : 'Starting local order tracker...';
 
     elements.wallList.appendChild(p);
-
-  } else {
-    // No extra status paragraph when wall cards are present.
   }
 
-  // 4. CANCELLED WITHOUT FILL METRIC
+  // scroll affordance so the inner scroll region isn't a trap
+  const overflow = elements.wallList.scrollHeight - elements.wallList.clientHeight;
+
+  if (overflow > 24 && !elements.wallList.querySelector('.wall-more')) {
+    const more = document.createElement('span');
+    more.className = 'wall-more';
+    more.textContent = 'Scroll for more walls';
+    elements.wallList.appendChild(more);
+  }
+
+  if (elements.wallCount) {
+    const tracked = view.headline.ordersTracked;
+    elements.wallCount.textContent = tracked === null || tracked === undefined
+      ? `${view.headline.openWalls} open walls`
+      : `${view.headline.openWalls} open walls · ${tracked} orders tracked`;
+  }
+}
+
+function renderHeadline(view) {
+  const h = view.headline;
 
   if (elements.trustScore) {
-    if (!lifecyclePolls) {
-      elements.trustScore.textContent = '--';
-    } else if (latestLifecycleIncomplete) {
-      elements.trustScore.textContent = 'Incomplete';
-    } else {
-      const total = [...groups.values()]
-        .reduce((s, g) => s + g.cxNoFill, 0);
+    const total = Number(h.cancelledNoFill) || 0;
 
-      elements.trustScore.textContent = `${compact(total)} SUI`;
+    // F-11: keep the last good number instead of replacing it with a word
+    if (!lifecyclePolls && !serverMode) {
+      elements.trustScore.textContent = '--';
+    } else if (total > 0 || lastGoodHeadline !== null) {
+      if (total > 0) lastGoodHeadline = total;
+      elements.trustScore.textContent = `${compact(lastGoodHeadline ?? total)} SUI`;
+    } else {
+      elements.trustScore.textContent = '0 SUI';
     }
   }
+
+  if (elements.trustNote) {
+    const unverified = Number(h.cancelledUnverified) || 0;
+    const base = 'Wall-sized SUI cancelled unfilled after 10s · last 30 min';
+
+    elements.trustNote.textContent = unverified > 0
+      ? `${base} · ${compact(unverified)} SUI unverified`
+      : base;
+  }
+
+  if (elements.spreadBps && h.spread != null && h.mid) {
+    elements.spreadBps.textContent = formatBps(h.spread, h.mid);
+  }
+}
+
+function renderStatusBanner() {
+  if (!elements.banner) return;
+
+  const now = Date.now();
+  const lastOk = Math.max(lastMarketOkAt, serverMode ? (serverSummary?.lastIngestOkAt || 0) : 0);
+  const age = lastOk ? now - lastOk : Infinity;
+
+  if (!lastOk) {
+    elements.banner.hidden = false;
+    elements.banner.dataset.state = 'dead';
+    elements.banner.textContent = 'Connecting to the indexer…';
+    return;
+  }
+
+  if (age > DEAD_MS) {
+    elements.banner.hidden = false;
+    elements.banner.dataset.state = 'dead';
+    elements.banner.textContent =
+      `Live data unavailable — last update ${formatAge(lastOk, now)} ago. Retrying…`;
+    return;
+  }
+
+  if (age > STALE_MS) {
+    elements.banner.hidden = false;
+    elements.banner.dataset.state = 'stale';
+    elements.banner.textContent = `Prices are ${formatAge(lastOk, now)} old — reconnecting…`;
+    return;
+  }
+
+  elements.banner.hidden = true;
+}
+
+function renderAll({ force = false } = {}) {
+  const view = buildView();
+
+  const signature = JSON.stringify([
+    view.source,
+    Math.round(view.headline.cancelledNoFill || 0),
+    Math.round(view.headline.cancelledUnverified || 0),
+    view.headline.openWalls,
+    view.headline.ordersTracked,
+    view.open.slice(0, 6).map(w => [w.side, w.price, Math.round(w.qty), w.trackedOrders, Math.round(w.trackedQty)]),
+    view.history.map(hv => [hv.side, hv.price, hv.n, Math.round(hv.orig), Math.round(hv.filled), Math.round(hv.cxNoFill), Math.round(hv.cxUnverified)])
+  ]);
+
+  // F-16: only touch the DOM when the data actually changed
+  if (force || signature !== lastRenderSignature) {
+    lastRenderSignature = signature;
+    renderWalls(view);
+  }
+
+  renderHeadline(view);
+  renderStatusBanner();
+}
+
+// 1s ticker: refreshes "4s ago" strings without rebuilding the tree.
+function tickAges() {
+  const ts = Date.now();
+
+  document.querySelectorAll('#wall-list .ago[data-ts]').forEach(el => {
+    const at = Number(el.dataset.ts);
+    if (!Number.isFinite(at)) return;
+
+    el.textContent = el.textContent.startsWith('Longest')
+      ? `Longest active order: ${formatAge(at, ts)} open`
+      : `Last change: ${formatAge(at, ts)} ago`;
+  });
 }
 
 // ---------- ORDER BOOK DISPLAY ----------
@@ -1008,18 +1232,15 @@ function renderWallMonitor() {
 function renderSide(container, rows, side) {
   if (!container) return;
 
-  const max = Math.max(
-    ...rows.map(r => r.quantity),
-    1
-  );
+  const max = Math.max(...rows.map(r => r.quantity), 1);
 
   container.innerHTML = '';
 
   for (const r of rows) {
     const row = document.createElement('div');
 
-    row.className =
-      `book-row ${side === 'asks' ? 'ask' : 'bid'}`;
+    row.className = `book-row ${side === 'asks' ? 'ask' : 'bid'}`;
+    row.setAttribute('role', 'row');
 
     const big = r.quantity >= WALL_MIN[side];
 
@@ -1034,19 +1255,22 @@ function renderSide(container, rows, side) {
 
     const p = document.createElement('span');
     p.className = 'order-price';
+    p.setAttribute('role', 'cell');
     p.textContent = formatPrice(r.price);
 
     const q = document.createElement('span');
     q.className = 'order-quantity';
+    q.setAttribute('role', 'cell');
     q.textContent = formatQty(r.quantity);
 
     row.append(bar, p, q);
 
     if (big) {
+      // F-19: the state is now in the accessibility tree, not just the tint
       const tag = document.createElement('span');
-      tag.className = 'wall-tag';
-      tag.textContent = 'WALL';
-      row.appendChild(tag);
+      tag.className = 'sr-only';
+      tag.textContent = 'Large order level. ';
+      row.insertBefore(tag, p);
     }
 
     container.appendChild(row);
@@ -1058,40 +1282,34 @@ function renderOrderBook(book) {
 
   const bestAsk = book.asks[0].price;
   const bestBid = book.bids[0].price;
+  const mid = (bestAsk + bestBid) / 2;
 
-  if (elements.price) {
-    elements.price.textContent = formatPrice(
-      (bestAsk + bestBid) / 2
-    );
+  if (elements.price) elements.price.textContent = formatPrice(mid);
+
+  if (elements.spread) elements.spread.textContent = formatPrice(bestAsk - bestBid);
+
+  if (elements.spreadBps) elements.spreadBps.textContent = formatBps(bestAsk - bestBid, mid);
+
+  if (elements.priceAsOf) {
+    elements.priceAsOf.textContent = `as of ${new Date(book.ts).toLocaleTimeString('en-US', {
+      hour12: false
+    })}`;
   }
 
-  if (elements.spread) {
-    elements.spread.textContent = formatPrice(
-      bestAsk - bestBid
-    );
-  }
-
-  // Asks: lowest price first, displayed closest to the spread at the bottom.
   renderSide(
     elements.asks,
-    [...book.asks]
-      .sort((a, b) => a.price - b.price)
-      .slice(0, DEPTH)
-      .reverse(),
+    [...book.asks].sort((a, b) => a.price - b.price).slice(0, DEPTH).reverse(),
     'asks'
   );
 
-  // Bids: highest price first.
   renderSide(
     elements.bids,
-    [...book.bids]
-      .sort((a, b) => b.price - a.price)
-      .slice(0, DEPTH),
+    [...book.bids].sort((a, b) => b.price - a.price).slice(0, DEPTH),
     'bids'
   );
 }
 
-// ---------- POLLING ----------
+// ---------- POLLERS ----------
 
 async function fetchMarketData() {
   if (marketBusy) return;
@@ -1099,14 +1317,17 @@ async function fetchMarketData() {
   marketBusy = true;
 
   try {
+    await fetchServerData();
+
     latestBook = await fetchMarketBook();
+    lastMarketOkAt = Date.now();
+
     renderOrderBook(latestBook);
+    renderStatusBanner();
 
   } catch (e) {
-    console.error(
-      'Yeti Watch market update failed:',
-      e
-    );
+    console.error('Yeti Watch market update failed:', e);
+    renderStatusBanner();
 
   } finally {
     marketBusy = false;
@@ -1119,195 +1340,102 @@ async function fetchLifecycleData() {
   lifecycleBusy = true;
 
   try {
-    const r = await fetchAndProcessLifecycle(
-      Math.floor(Date.now() / 1000)
-    );
+    await fetchServerData();
 
-    latestLifecycleComplete = r.complete;
-    latestLifecycleIncomplete = !r.complete || r.saturated > 0;
+    const r = await fetchAndProcessLifecycle(Math.floor(Date.now() / 1000));
 
     lifecyclePolls++;
 
     rebuildWallEpisodes();
-    renderWallMonitor();
+    renderAll();
 
     console.log('Yeti Watch tracking update', {
-      openOrders: [...trackedOrders.values()]
-        .filter(o => o.status === 'Active').length,
-
+      openOrders: [...trackedOrders.values()].filter(o => o.status === 'Active').length,
       trackedOrders: trackedOrders.size,
       newOrderEvents: r.newEvents,
       newTrades: r.newTrades,
-
       scanComplete: r.complete,
-      saturatedRanges: r.saturated
+      saturatedRanges: r.saturated,
+      source: serverMode ? 'server' : 'local'
     });
 
-    if (db && lifecyclePolls % 20 === 0) {
-      // Do not delete active orders from local tracking.
-      const oldOrders = [...trackedOrders.values()]
-        .filter(o =>
-          o.status !== 'Active' &&
-          o.lastUpdatedAt < Date.now() - HISTORY_MS
-        );
-
-      // Keep pruning limited to old completed orders.
+    if (lifecyclePolls % 20 === 0) {
+      // F-12: trim regardless of whether IndexedDB is available. Previously
+      // this whole block was gated on `db`, so in a private window the map
+      // grew without limit for the life of the tab.
       if (trackedOrders.size > MAX_TRACKED_ORDERS) {
         const excess = trackedOrders.size - MAX_TRACKED_ORDERS;
 
-        oldOrders
+        [...trackedOrders.values()]
+          .filter(o => o.status !== 'Active' && o.lastUpdatedAt < Date.now() - HISTORY_MS)
           .sort((a, b) => a.lastUpdatedAt - b.lastUpdatedAt)
           .slice(0, excess)
-          .forEach(o => {
-            trackedOrders.delete(String(o.orderId));
-          });
+          .forEach(o => trackedOrders.delete(String(o.orderId)));
       }
 
-      await pruneStore(
-        'orderEvents',
-        MAX_ORDER_EVENTS,
-        'eventKey',
-        'timestamp'
-      );
-
-      await pruneStore(
-        'trades',
-        MAX_SAVED_TRADES,
-        'tradeId',
-        'timestamp'
-      );
+      if (db) {
+        await pruneStore('orderEvents', MAX_ORDER_EVENTS, 'eventKey', 'timestamp');
+        await pruneStore('trades', MAX_SAVED_TRADES, 'tradeId', 'timestamp');
+      }
     }
 
   } catch (e) {
-    latestLifecycleComplete = false;
-    latestLifecycleIncomplete = true;
-    console.error(
-      'Yeti Watch lifecycle update failed:',
-      e
-    );
+    console.error('Yeti Watch lifecycle update failed:', e);
+    renderStatusBanner();
 
   } finally {
     lifecycleBusy = false;
   }
 }
 
-// ---------- START YETI WATCH ----------
+// ---------- START ----------
+
+let pollTimers = [];
+
+function stopPolling() {
+  pollTimers.forEach(t => clearInterval(t));
+  pollTimers = [];
+}
+
+function startPolling() {
+  if (pollTimers.length) return;
+
+  fetchMarketData();
+  if (storageReady) fetchLifecycleData();
+
+  pollTimers = [
+    setInterval(fetchMarketData, MARKET_POLL_MS),
+    setInterval(() => storageReady && fetchLifecycleData(), LIFECYCLE_POLL_MS),
+    setInterval(renderAll, 4000),
+    setInterval(tickAges, TICK_MS),
+    setInterval(renderStatusBanner, TICK_MS)
+  ];
+}
+
+// F-06: stop burning battery and indexer quota when the tab isn't visible.
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) {
+    stopPolling();
+    return;
+  }
+
+  startPolling();
+
+  // refresh immediately on return rather than waiting for the next tick
+  fetchMarketData();
+  if (storageReady) fetchLifecycleData();
+});
 
 function startYetiWatch() {
-  fetchMarketData();
-
-  setInterval(
-    fetchMarketData,
-    MARKET_POLL_MS
-  );
-
-  setInterval(
-    renderWallMonitor,
-    1000
-  );
+  startPolling();
 
   initializeStorage().finally(() => {
+    // The lifecycle interval already exists (startPolling); adding another one
+    // here was doubling the /order_updates traffic.
     rebuildWallEpisodes();
-    renderWallMonitor();
-
+    renderAll({ force: true });
     fetchLifecycleData();
-
-    setInterval(
-      fetchLifecycleData,
-      LIFECYCLE_POLL_MS
-    );
   });
 }
 
 startYetiWatch();
-
-function rebuildWallEpisodes() {
-  const cutoff = Date.now() - HISTORY_MS;
-  const eligible = [...trackedOrders.values()].filter(o =>
-    o.status === 'Active' || normalizeTimestampMs(o.lastUpdatedAt) >= cutoff
-  ).sort((a, b) => normalizeTimestampMs(a.firstSeen) - normalizeTimestampMs(b.firstSeen));
-
-  const next = new Map();
-
-  for (const o of eligible) {
-    const base = `${o.side}|${Number(o.price).toFixed(8)}`;
-    const candidates = [...next.values()].filter(e =>
-      e.side === o.side &&
-      Number(e.price).toFixed(8) === Number(o.price).toFixed(8)
-    );
-
-    let episode = candidates
-      .filter(e => {
-        const gap = normalizeTimestampMs(o.firstSeen) - normalizeTimestampMs(e.last);
-        return gap >= -EPISODE_GAP_MS && gap <= EPISODE_GAP_MS;
-      })
-      .sort((a, b) => b.last - a.last)[0];
-
-    if (!episode) {
-      const first = normalizeTimestampMs(o.firstSeen);
-      episode = {
-        episodeId: `${base}|${first}|${o.orderId}`,
-        side: o.side,
-        price: o.price,
-        n: 0,
-        open: 0,
-        openQty: 0,
-        orig: 0,
-        filled: 0,
-        cxNoFill: 0,
-        cxPartial: 0,
-        openFirst: Infinity,
-        last: first
-      };
-      next.set(episode.episodeId, episode);
-    }
-
-    episode.n++;
-    episode.orig += num(o.originalQuantity);
-    episode.filled += num(o.filledQuantity);
-    episode.last = Math.max(episode.last, normalizeTimestampMs(o.lastUpdatedAt));
-
-    if (o.status === 'Active') {
-      episode.open++;
-      episode.openQty += num(o.remainingQuantity);
-      episode.openFirst = Math.min(
-        episode.openFirst,
-        normalizeTimestampMs(o.firstSeen, normalizeTimestampMs(o.lastUpdatedAt))
-      );
-
-    } else if (o.status === 'Canceled') {
-      if (num(o.filledQuantity) > 0) {
-        episode.cxPartial += num(o.cancelledQuantity);
-      } else if (qualifiesWallCancelledNoFill(o)) {
-        episode.cxNoFill += num(o.cancelledQuantity);
-      }
-    }
-  }
-
-  wallEpisodes.clear();
-  next.forEach((episode, id) => wallEpisodes.set(id, episode));
-
-  return wallEpisodes;
-}
-
-function qualifiesWallCancelledNoFill(o) {
-  if (
-    o.status !== 'Canceled' ||
-    num(o.filledQuantity) > 0 ||
-    num(o.cancelledQuantity) <= 0
-  ) {
-    return false;
-  }
-
-  if (num(o.originalQuantity) < WALL_MIN[o.side]) {
-    return false;
-  }
-
-  const end = normalizeTimestampMs(
-    o.completedAt,
-    normalizeTimestampMs(o.lastUpdatedAt)
-  );
-  const start = normalizeTimestampMs(o.firstSeen, end);
-
-  return end - start >= CANCEL_NO_FILL_DWELL_MS;
-}

@@ -4,7 +4,30 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta name="theme-color" content="#E8F0F4">
-  <title>Yeti Watch</title>
+
+  <title>Yeti Watch — SUI/USDC wall tracker</title>
+  <meta name="description" content="Live SUI/USDC order book and wall tracker. See which large orders get cancelled before they trade.">
+  <link rel="canonical" href="https://yeti-watch.inkk.workers.dev/">
+
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="Yeti Watch — SUI/USDC wall tracker">
+  <meta property="og:description" content="See the walls. Track the bluffs.">
+  <meta property="og:url" content="https://yeti-watch.inkk.workers.dev/">
+  <meta property="og:image" content="/og-card.png">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="Yeti Watch — SUI/USDC wall tracker">
+  <meta name="twitter:description" content="See the walls. Track the bluffs.">
+  <meta name="twitter:image" content="/og-card.png">
+
+  <link rel="icon" type="image/png" sizes="32x32" href="/favicon.png">
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png">
+
+  <!-- F-15: fonts moved out of style.css (@import) so they no longer form a
+       CSS -> CSS -> font serial chain. Preconnect cuts the handshake cost. -->
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap">
+
   <link rel="stylesheet" href="/src/css/style.css">
 </head>
 
@@ -13,10 +36,13 @@
 
     <header class="topbar">
       <a class="brand" href="/" aria-label="Yeti Watch home">
-        <img src="/src/assets/yeti.png" alt="" class="brand-mascot">
+        <img src="/src/assets/yeti-192.webp" alt="" class="brand-mascot" width="38" height="38" decoding="async">
         <span>Yeti Watch</span>
       </a>
     </header>
+
+    <!-- F-04: connection / staleness state. Populated by app.js. -->
+    <div id="status-banner" class="status-banner" role="status" aria-live="polite" hidden></div>
 
     <main class="dashboard">
 
@@ -28,20 +54,23 @@
 
         <div class="market-price">
           <span class="price-label">Mid price</span>
-          <strong id="mid-price">---</strong>
+          <strong id="mid-price" aria-live="polite" aria-atomic="true">---</strong>
           <span class="price-unit">USDC</span>
+          <span id="price-asof" class="price-asof"></span>
         </div>
       </section>
 
+      <!-- F-17: final copy lives in the HTML now. app.js no longer overwrites it,
+           so there is no flash of the retired "Pool trust / --%" concept. -->
       <section class="trust-panel">
         <div class="trust-content">
-          <span class="trust-label">Pool trust</span>
-          <strong id="trust-score">--%</strong>
-          <p>Large orders pulled before a trade</p>
+          <span class="trust-label">Wall cancellations, no fill</span>
+          <strong id="trust-score" aria-live="polite" aria-atomic="true">--</strong>
+          <p id="trust-note">Wall-sized SUI cancelled unfilled after 10s &middot; last 30 min</p>
         </div>
 
         <div class="trust-mascot">
-          <img src="/src/assets/yeti.png" alt="Yeti Watch mascot">
+          <img src="/src/assets/yeti-192.webp" alt="" width="88" height="88" decoding="async">
         </div>
       </section>
 
@@ -51,32 +80,34 @@
         </div>
 
         <div class="book-sides">
+          <!-- F-22: table semantics so screen readers get a grid, not div soup.
+               F-20: "Sell orders"/"Asks" was a duplicate label — kept one. -->
           <div class="book-column book-asks">
-            <div class="book-column-heading">
+            <div class="book-column-heading" id="asks-heading">
               <span>Sell orders</span>
-              <small>Asks</small>
-            </div>
-            <div class="book-columns">
-              <span>Price <small>(USDC)</small></span>
-              <span>Amount <small>(SUI)</small></span>
             </div>
 
-            <div class="book-side asks" id="asks">
+            <div class="book-columns" role="row">
+              <span role="columnheader">Price <small>(USDC)</small></span>
+              <span role="columnheader">Amount <small>(SUI)</small></span>
+            </div>
+
+            <div class="book-side asks" id="asks" role="table" aria-labelledby="asks-heading">
               <p class="book-loading">Loading sell orders...</p>
             </div>
           </div>
 
           <div class="book-column book-bids">
-            <div class="book-column-heading">
+            <div class="book-column-heading" id="bids-heading">
               <span>Buy orders</span>
-              <small>Bids</small>
-            </div>
-            <div class="book-columns">
-              <span>Price <small>(USDC)</small></span>
-              <span>Amount <small>(SUI)</small></span>
             </div>
 
-            <div class="book-side bids" id="bids">
+            <div class="book-columns" role="row">
+              <span role="columnheader">Price <small>(USDC)</small></span>
+              <span role="columnheader">Amount <small>(SUI)</small></span>
+            </div>
+
+            <div class="book-side bids" id="bids" role="table" aria-labelledby="bids-heading">
               <p class="book-loading">Loading buy orders...</p>
             </div>
           </div>
@@ -85,6 +116,7 @@
         <div class="book-spread">
           <span>Spread</span>
           <strong id="spread">---</strong>
+          <span id="spread-bps" class="spread-bps"></span>
         </div>
       </section>
 
@@ -94,8 +126,8 @@
           <span id="wall-count" class="wall-count">0 active</span>
         </div>
 
-        <p class="wall-description">
-          Large orders and what happens to them.
+        <p class="wall-description" id="wall-description">
+          Price levels flagged above 5,000 SUI (sell) / 10,000 SUI (buy).
         </p>
 
         <div id="wall-list" class="wall-list">
