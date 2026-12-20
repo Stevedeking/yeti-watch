@@ -37,6 +37,8 @@ const SERVER_API = (() => {
 // A failed probe costs one 404 in the console, so retry rarely. A successful
 // one is re-checked on the same cadence in case the Worker goes away.
 const SERVER_RETRY_MS = 5 * 60 * 1000;
+const SERVER_MAX_AGE_MS = 5 * 60 * 1000;   // server data older than this is ignored
+const SERVER_RECHECK_FAST_MS = 30 * 1000;  // while the server isn't ready, look again soon
 
 const POOL = 'SUI_USDC';
 const DEPTH = 12, BOOK_DEPTH = 100;
@@ -431,7 +433,8 @@ async function fetchServerData() {
   // Gate all retries — previously this only throttled when serverMode was
   // true, so a static deployment re-probed /api on every 3s poll.
   if (!SERVER_API) return;
-  if (Date.now() - serverTriedAt < SERVER_RETRY_MS) return;
+  // keep a working server view fresh (15s); otherwise probe less often
+  if (Date.now() - serverTriedAt < (serverMode ? 15 * 1000 : SERVER_RETRY_MS)) return;
 
   serverTriedAt = Date.now();
 
@@ -445,6 +448,16 @@ async function fetchServerData() {
       throw new Error('no server summary');
     }
 
+    // A zeroed or half-empty API reply must not replace a working local tracker.
+    // Server mode needs a stored book snapshot AND a recent successful ingest.
+    const ingestAge = Number.isFinite(summary.lastIngestOkAt)
+      ? Date.now() - summary.lastIngestOkAt
+      : Infinity;
+
+    if (!Number.isFinite(summary.asOf) || ingestAge > SERVER_MAX_AGE_MS) {
+      throw new Error('server data not ready or stale');
+    }
+
     serverSummary = summary;
     serverWalls = walls;
     serverMode = true;
@@ -453,6 +466,8 @@ async function fetchServerData() {
     serverMode = false;
     serverSummary = null;
     serverWalls = null;
+    // not ready yet (e.g. first backfill still running): re-probe in 30s, not 5 min
+    serverTriedAt = Date.now() - (SERVER_RETRY_MS - SERVER_RECHECK_FAST_MS);
   }
 }
 

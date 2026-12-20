@@ -1,7 +1,10 @@
 import { ingest } from "./ingest.js";
 import { openWalls, wallHistory, summary, readBook } from "./queries.js";
 
+// Treat null / "" / NaN as "not provided". Plain Number(null) is 0, which is
+// finite, so searchParams.get("x") === null used to turn every default into 0.
 const n = (v, d) => {
+  if (v === null || v === undefined || v === "") return d;
   const r = Number(v);
   return Number.isFinite(r) ? r : d;
 };
@@ -55,8 +58,11 @@ async function handleApi(req, env, url) {
       const row = await env.DB.prepare("SELECT value FROM meta WHERE key = 'last_ok'").first();
       const ok = row ? n(row.value, 0) : 0;
       const age = Date.now() - ok;
+      const errRow = await env.DB.prepare("SELECT value FROM meta WHERE key = 'last_error'").first();
+      let lastError = null;
+      try { lastError = errRow ? JSON.parse(errRow.value) : null; } catch { /* ignore */ }
       return json(
-        { ok: age < 180000, lastIngestOkAt: ok || null, ageMs: ok ? age : null },
+        { ok: age < 180000, lastIngestOkAt: ok || null, ageMs: ok ? age : null, lastError },
         { status: age < 180000 ? 200 : 503, maxAge: 0 }
       );
     }
@@ -90,19 +96,17 @@ export default {
       headers.set("cache-control", "no-cache");
     }
 
-    // F-18: no soft-404s for non-navigation requests (missing assets, robots.txt, typos)
+    // F-18: no soft-404s. Only real page navigations get the app shell.
     const isNav =
       req.headers.get("sec-fetch-mode") === "navigate" ||
       (req.headers.get("accept") || "").includes("text/html");
-    const looksLikeFile = /\.[a-z0-9]{2,5}$/i.test(url.pathname);
+    const isHtml = (res.headers.get("content-type") || "").includes("text/html");
 
-    if (res.status === 404 || (looksLikeFile && !isNav && !url.pathname.startsWith("/assets/"))) {
-      if (!isNav) {
-        return new Response("Not found", {
-          status: 404,
-          headers: { "content-type": "text/plain; charset=utf-8", "cache-control": "public, max-age=3600" },
-        });
-      }
+    if (!isNav && url.pathname !== "/" && (res.status === 404 || isHtml)) {
+      return new Response("Not found", {
+        status: 404,
+        headers: { "content-type": "text/plain; charset=utf-8", "cache-control": "public, max-age=3600" },
+      });
     }
 
     return new Response(res.body, { status: res.status, headers });
@@ -113,7 +117,18 @@ export default {
     ctx.waitUntil(
       ingest(env).then(
         (s) => console.log("yeti ingest", JSON.stringify(s)),
-        (err) => console.error("yeti ingest failed", String(err))
+        async (err) => {
+          console.error("yeti ingest failed", String(err));
+          try {
+            await env.DB.prepare(
+              "INSERT INTO meta (key, value) VALUES ('last_error', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value"
+            )
+              .bind(JSON.stringify({ at: Date.now(), message: String(err && err.stack ? err.stack : err).slice(0, 1500) }))
+              .run();
+          } catch (e) {
+            console.error("yeti could not persist error", String(e));
+          }
+        }
       )
     );
   },
