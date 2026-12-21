@@ -11,8 +11,7 @@
     "assets": "python3 tools/make-assets.py",
 
     "dev:server": "node tools/dev-server.mjs",
-    "test:server": "node server/test/run.mjs",
-    "test:idempotency": "node server/test/idempotency.mjs",
+    "test:server": "node server/test/tracker.mjs",
 
     "db:create": "wrangler d1 create yeti-watch",
     "db:migrate": "wrangler d1 migrations apply yeti-watch --remote",

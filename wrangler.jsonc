@@ -13,9 +13,9 @@
     "not_found_handling": "single-page-application"
   },
 
-  // Server-side wall aggregation. Create it first:
-  //   npx wrangler d1 create yeti-watch
-  // then paste the id below.
+  // D1 now holds ONE row: the latest snapshot the Ticker publishes (see
+  // server/src/tracker.js). Tracking state itself lives in the Durable Object, so a
+  // busy market no longer burns through D1's row-write limits.
   "d1_databases": [
     {
       "binding": "DB",
@@ -24,7 +24,8 @@
     }
   ],
 
-  // The ticker runs ingest every TICK_MS (default 5s); the minute cron is its watchdog.
+  // The Ticker owns tracking and publishes a snapshot every TICK_MS (default 5s);
+  // the minute cron below is only its watchdog.
   "durable_objects": {
     "bindings": [{ "name": "TICKER", "class_name": "Ticker" }]
   },

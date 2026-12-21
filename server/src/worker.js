@@ -1,5 +1,4 @@
-import { ingest } from "./ingest.js";
-import { openWalls, wallHistory, summary, readBook, fillAudit } from "./queries.js";
+import { Tracker } from "./tracker.js";
 
 // Treat null / "" / NaN as "not provided". Plain Number(null) is 0, which is
 // finite, so searchParams.get("x") === null used to turn every default into 0.
@@ -19,79 +18,119 @@ const json = (data, { status = 200, maxAge = 5 } = {}) =>
     },
   });
 
-async function recordError(env, err) {
-  console.error("yeti ingest failed", String(err));
-  try {
-    await env.DB.prepare(
-      "INSERT INTO meta (key, value) VALUES ('last_error', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value"
-    )
-      .bind(JSON.stringify({ at: Date.now(), message: String(err && err.stack ? err.stack : err).slice(0, 1500) }))
-      .run();
-  } catch (e) {
-    console.error("yeti could not persist error", String(e));
-  }
-}
+// ── Ticker (Durable Object) ──────────────────────────────────────────────────
+// Cron triggers cannot run more than once a minute; a Durable Object alarm can. One
+// object ("main") re-arms its own alarm every TICK_MS. It also OWNS the tracking
+// state, in memory (see tracker.js for why), and writes one finished snapshot row
+// to D1 per tick. The once-a-minute cron is only a watchdog that re-arms the alarm.
+const SNAPSHOT_SQL =
+  "INSERT INTO meta (key, value) VALUES ('snapshot', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value";
+const PERSIST_EVERY_MS = 60 * 1000;
 
-// ── Ticker ──────────────────────────────────────────────────────────────────
-// Cron triggers cannot run more than once a minute. A Durable Object alarm can,
-// so one object ("main") re-arms its own alarm every TICK_MS and runs the same
-// ingest each time. The once-a-minute cron stays as a watchdog: it re-arms the
-// alarm if it ever stopped, and runs ingest itself if the ticker has gone quiet.
 export class Ticker {
   constructor(state, env) {
     this.state = state;
     this.env = env;
+    this.tracker = new Tracker(env);
+    this.lastError = null;
+    this.lastPersistAt = 0;
+    this.lastTick = null;
+    this.restored = 0;
+
+    if (state.blockConcurrencyWhile) {
+      state.blockConcurrencyWhile(async () => {
+        try {
+          this.restored = this.tracker.restore(await state.storage.get("state"));
+        } catch (err) {
+          console.warn("yeti: could not restore state", String(err));
+        }
+      });
+    }
   }
 
   tickMs() {
-    // TICK_MS=0 switches the ticker off (cron-only mode)
     const t = n(this.env.TICK_MS, 5000);
-    return t <= 0 ? 0 : Math.max(2000, t);
+    return t <= 0 ? 5000 : Math.max(2000, t);
   }
 
   async fetch(req) {
     const url = new URL(req.url);
-    if (url.pathname !== "/ensure") return new Response("not found", { status: 404 });
 
-    const tick = this.tickMs();
-    const next = await this.state.storage.getAlarm();
-    if (tick > 0 && next === null) await this.state.storage.setAlarm(Date.now() + 500);
-    if (tick === 0 && next !== null) await this.state.storage.deleteAlarm();
-    return new Response(JSON.stringify({ tickMs: tick, armed: tick > 0, nextAlarm: next }), {
-      headers: { "content-type": "application/json" },
-    });
+    if (url.pathname === "/ensure") {
+      const next = await this.state.storage.getAlarm();
+      if (next === null) await this.state.storage.setAlarm(Date.now() + 500);
+      return json({ tickMs: this.tickMs(), armed: true, nextAlarm: next }, { maxAge: 0 });
+    }
+
+    if (url.pathname === "/status") {
+      return json(
+        {
+          tickMs: this.tickMs(),
+          ticks: this.tracker.ticks,
+          lastOkAt: this.tracker.lastOkAt,
+          ordersTracked: this.tracker.orders.size,
+          restoredOrders: this.restored,
+          lastTick: this.lastTick,
+          lastError: this.lastError,
+          nextAlarm: await this.state.storage.getAlarm(),
+        },
+        { maxAge: 0 }
+      );
+    }
+
+    return new Response("not found", { status: 404 });
   }
 
   async alarm() {
     const started = Date.now();
-    const tick = this.tickMs();
     try {
-      const stats = await ingest(this.env);
-      if (stats && (stats.events || stats.truncated || !stats.complete)) {
-        console.log("yeti tick", JSON.stringify(stats));
+      const stats = await this.tracker.tick();
+      this.lastTick = { at: Date.now(), ...stats };
+      const snap = this.tracker.snapshot(Date.now(), stats);
+
+      // the ONLY D1 write: one row, replaced each tick
+      await this.env.DB.prepare(SNAPSHOT_SQL).bind(JSON.stringify(snap)).run();
+      this.lastError = null;
+
+      if (Date.now() - this.lastPersistAt >= PERSIST_EVERY_MS) {
+        this.lastPersistAt = Date.now();
+        await this.state.storage.put("state", this.tracker.persistable());
       }
     } catch (err) {
-      await recordError(this.env, err);
+      // keep ticking: the in-memory state is still good, and if the failure was a
+      // D1 limit the next successful write publishes everything we collected
+      this.lastError = {
+        at: Date.now(),
+        message: String(err && err.message ? err.message : err).slice(0, 600),
+      };
+      console.error("yeti tick failed", this.lastError.message);
     } finally {
       // always re-arm, even after a failure, or the ticker would die silently
-      if (tick > 0) {
-        const wait = Math.max(500, tick - (Date.now() - started));
-        await this.state.storage.setAlarm(Date.now() + wait);
-      }
+      const wait = Math.max(500, this.tickMs() - (Date.now() - started));
+      await this.state.storage.setAlarm(Date.now() + wait);
     }
   }
 }
 
-function apiParams(env, url) {
-  // ?threshold=N overrides both sides; otherwise sell and buy have their own
-  // defaults (5,000 / 10,000 SUI), matching what the page advertises.
-  const override = url.searchParams.get("threshold");
-  const ask = n(override, n(env.WALL_THRESHOLD_ASK, 5000));
-  const bid = n(override, n(env.WALL_THRESHOLD_BID, n(env.WALL_THRESHOLD, 10000)));
-  return {
-    threshold: { ask, bid },
-    windowMs: n(url.searchParams.get("window"), n(env.WINDOW_MS, 1800000)),
-  };
+// ── read API: serves the latest snapshot ─────────────────────────────────────
+async function readSnapshot(env) {
+  const row = await env.DB.prepare("SELECT value FROM meta WHERE key = 'snapshot'").first();
+  if (!row) return null;
+  try {
+    return JSON.parse(row.value);
+  } catch {
+    return null;
+  }
+}
+
+async function tickerStatus(env) {
+  if (!env.TICKER) return { error: "no ticker binding" };
+  try {
+    const stub = env.TICKER.get(env.TICKER.idFromName("main"));
+    return await (await stub.fetch("https://ticker/status")).json();
+  } catch (err) {
+    return { error: String(err) };
+  }
 }
 
 async function handleApi(req, env, url) {
@@ -107,54 +146,49 @@ async function handleApi(req, env, url) {
     });
   }
 
-  const params = apiParams(env, url);
+  const now = Date.now();
+
+  if (url.pathname === "/api/health") {
+    let snap = null;
+    let readError = null;
+    try {
+      snap = await readSnapshot(env);
+    } catch (err) {
+      readError = String(err);
+    }
+    const age = snap ? now - snap.builtAt : null;
+    const ok = age !== null && age < 60000;
+    // healthy: stay cheap. Not healthy: ask the ticker WHY (D1 limit vs indexer, etc.)
+    const ticker = ok ? undefined : await tickerStatus(env);
+    return json(
+      {
+        ok,
+        lastIngestOkAt: snap ? snap.builtAt : null,
+        ageMs: age,
+        tickMs: n(env.TICK_MS, 5000),
+        lastError: ticker?.lastError ?? (readError ? { message: readError } : null),
+        ticker,
+      },
+      { status: ok ? 200 : 503, maxAge: 0 }
+    );
+  }
+
+  const known = ["/api/summary", "/api/walls", "/api/book", "/api/audit"];
+  if (!known.includes(url.pathname)) return json({ error: "unknown endpoint" }, { status: 404, maxAge: 0 });
+
+  const snap = await readSnapshot(env);
+  if (!snap) return json({ error: "no snapshot yet" }, { status: 503, maxAge: 0 });
 
   switch (url.pathname) {
     case "/api/summary":
-      return json(await summary(env, params));
-
-    case "/api/walls": {
-      const [open, hist] = await Promise.all([
-        openWalls(env, params),
-        wallHistory(env, params),
-      ]);
-      const book = await readBook(env);
-      return json({
-        asOf: book?.fetchedAt ?? null,
-        threshold: params.threshold,
-        windowMs: params.windowMs,
-        open,
-        history: hist.rows,
-        historyLevels: hist.totalLevels,
-        historySpanMs: hist.spanMs,
-        historyTotals: hist.totals,
-      });
-    }
-
-    case "/api/audit":
-      return json(await fillAudit(env, params), { maxAge: 10 });
-
-    case "/api/book": {
-      const book = await readBook(env);
-      if (!book) return json({ error: "no book snapshot yet" }, { status: 503, maxAge: 0 });
-      return json(book, { maxAge: 2 });
-    }
-
-    case "/api/health": {
-      const row = await env.DB.prepare("SELECT value FROM meta WHERE key = 'last_ok'").first();
-      const ok = row ? n(row.value, 0) : 0;
-      const age = Date.now() - ok;
-      const errRow = await env.DB.prepare("SELECT value FROM meta WHERE key = 'last_error'").first();
-      let lastError = null;
-      try { lastError = errRow ? JSON.parse(errRow.value) : null; } catch { /* ignore */ }
-      return json(
-        { ok: age < 180000, lastIngestOkAt: ok || null, ageMs: ok ? age : null, tickMs: n(env.TICK_MS, 5000), lastError },
-        { status: age < 180000 ? 200 : 503, maxAge: 0 }
-      );
-    }
-
+      // staleMs is computed now, so the page can see when the snapshot stops moving
+      return json({ ...snap.summary, staleMs: now - snap.builtAt, serverNow: now });
+    case "/api/walls":
+      return json(snap.walls);
+    case "/api/book":
+      return json(snap.book || { error: "no book snapshot yet" }, { maxAge: 2 });
     default:
-      return json({ error: "unknown endpoint" }, { status: 404, maxAge: 0 });
+      return json(snap.audit, { maxAge: 10 });
   }
 }
 
@@ -198,30 +232,15 @@ export default {
     return new Response(res.body, { status: res.status, headers });
   },
 
-  // Cron is now the watchdog (and the whole collector if TICK_MS=0 or no ticker).
+  // Cron is only the watchdog now: it re-arms the Ticker if its alarm ever stopped.
   async scheduled(event, env, ctx) {
     ctx.waitUntil(
       (async () => {
-        const ticking = env.TICKER && n(env.TICK_MS, 5000) > 0;
-
-        if (ticking) {
-          try {
-            const stub = env.TICKER.get(env.TICKER.idFromName("main"));
-            await stub.fetch("https://ticker/ensure");
-          } catch (err) {
-            await recordError(env, err);
-          }
-          // ticker healthy? then nothing else to do
-          const row = await env.DB.prepare("SELECT value FROM meta WHERE key = 'last_ok'").first();
-          const last = row ? n(row.value, 0) : 0;
-          if (Date.now() - last < 90000) return;
-        }
-
         try {
-          const s = await ingest(env);
-          console.log("yeti ingest", JSON.stringify(s));
+          const stub = env.TICKER.get(env.TICKER.idFromName("main"));
+          await stub.fetch("https://ticker/ensure");
         } catch (err) {
-          await recordError(env, err);
+          console.error("yeti watchdog failed", String(err));
         }
       })()
     );

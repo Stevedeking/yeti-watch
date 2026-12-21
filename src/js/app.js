@@ -37,7 +37,8 @@ const SERVER_API = (() => {
 // A failed probe costs one 404 in the console, so retry rarely. A successful
 // one is re-checked on the same cadence in case the Worker goes away.
 const SERVER_RETRY_MS = 5 * 60 * 1000;
-const SERVER_MAX_AGE_MS = 5 * 60 * 1000;   // server data older than this is ignored
+const SERVER_MAX_AGE_MS = 90 * 1000;       // server data older than this is ignored (ticks are ~5s)
+const SERVER_WARN_MS = 30 * 1000;          // ...and older than this earns a visible warning
 const SERVER_RECHECK_FAST_MS = 30 * 1000;  // while the server isn't ready, look again soon
 
 const POOL = 'SUI_USDC';
@@ -1256,6 +1257,10 @@ function renderHeadline(view) {
     // quote churn (an order replaced every few seconds) inflates the headline;
     // show how much of it rested long enough to look like a real wall
     if (Number.isFinite(sus)) parts.push(`${compact(sus)} SUI rested ${susS}s+`);
+    // server unavailable or stale: these numbers come from this browser alone
+    if (SERVER_API && view.source === 'local' && serverTriedAt > 0) {
+      parts.push('tracked in this browser only (server data unavailable)');
+    }
     if (unverified > 0) parts.push(`${compact(unverified)} SUI unverified`);
     else if (Number(h.cancelOrders) > 0 && Number(h.unverifiedOrders) === 0) {
       parts.push('every cancel watched from placement');
@@ -1295,6 +1300,21 @@ function renderStatusBanner() {
     elements.banner.hidden = false;
     elements.banner.dataset.state = 'stale';
     elements.banner.textContent = `Prices are ${formatAge(lastOk, now)} old — reconnecting…`;
+    return;
+  }
+
+  // Prices are live, but is the wall tracking behind them still moving? If the
+  // server snapshot freezes (e.g. a database limit) the page used to keep showing it
+  // with no sign anything was wrong.
+  const trackAge = serverMode && serverSummary?.lastIngestOkAt
+    ? now - serverSummary.lastIngestOkAt
+    : 0;
+
+  if (trackAge > SERVER_WARN_MS) {
+    elements.banner.hidden = false;
+    elements.banner.dataset.state = 'stale';
+    elements.banner.textContent =
+      `Wall tracking last updated ${formatAge(serverSummary.lastIngestOkAt, now)} ago — prices are live, wall numbers may be behind.`;
     return;
   }
 
