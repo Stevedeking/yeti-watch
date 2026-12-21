@@ -24,7 +24,14 @@
     }
   ],
 
-  // One ingest per minute, shared by every visitor (was 62 requests/min each).
+  // The ticker runs ingest every TICK_MS (default 5s); the minute cron is its watchdog.
+  "durable_objects": {
+    "bindings": [{ "name": "TICKER", "class_name": "Ticker" }]
+  },
+  "migrations": [
+    { "tag": "v1", "new_sqlite_classes": ["Ticker"] }
+  ],
+
   "triggers": {
     "crons": ["* * * * *"]
   },
@@ -35,6 +42,7 @@
     "WALL_THRESHOLD_ASK": "5000",
     "WALL_THRESHOLD_BID": "10000",
     "SUSTAINED_MS": "60000",
+    "TICK_MS": "5000",
     "MIN_REST_MS": "10000",
     "WINDOW_MS": "1800000",
     "MIN_TRACK": "25"

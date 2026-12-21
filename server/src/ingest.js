@@ -18,6 +18,8 @@ const SLICE_MS = 6 * 60 * 1000;
 const MAX_EVENTS = 6000;        // hard cap per run; cursor stops at the last processed event
 const ROWS_PER_STMT = 300;      // rows are passed as ONE json parameter, so there is no 100-variable limit
 const STMTS_PER_BATCH = 40;
+const PRUNE_EVERY_MS = 60 * 1000;
+let lastPruneAt = 0;           // per-isolate; pruning is cheap but pointless every 5s
 
 const n = (v, d = 0) => {
   const r = Number(v);
@@ -239,7 +241,7 @@ export async function ingest(env, { now = Date.now() } = {}) {
 
   // dedupe on event_key, then sort oldest-first
   const seen = new Set();
-  const events = updates.rows
+  let events = updates.rows
     .filter((e) => e && e.order_id && e.status)
     .filter((e) => {
       const k = eventKey(e);
@@ -248,6 +250,22 @@ export async function ingest(env, { now = Date.now() } = {}) {
       return true;
     })
     .sort((a, b) => normTs(a.timestamp) - normTs(b.timestamp));
+
+  // Each pass re-reads ~15s of overlap (late-arriving events). At a 5s tick that is
+  // the same events 3-4 times, and re-applying them rewrote every touched order row.
+  // Drop events already stored so only genuinely new events cost any writes.
+  if (events.length) {
+    const existing = new Set();
+    for (const part of chunk(events.map(eventKey), 1500)) {
+      const { results } = await db
+        .prepare("SELECT event_key FROM order_events WHERE event_key IN (SELECT value FROM json_each(?))")
+        .bind(JSON.stringify(part))
+        .all();
+      for (const r of results || []) existing.add(r.event_key);
+    }
+    stats.duplicates = existing.size;
+    events = events.filter((e) => !existing.has(eventKey(e)));
+  }
 
   // cap work per run; if capped, the cursor stops at the last event we processed
   let cursorTo = to;
@@ -408,12 +426,15 @@ export async function ingest(env, { now = Date.now() } = {}) {
   stats.orders = touched.size;
   stats.trades = trades.length;
 
-  // 5. prune
-  await db.batch([
+  // 5. prune (at most once a minute, however often we tick)
+  if (nowMs - lastPruneAt >= PRUNE_EVERY_MS) {
+    lastPruneAt = nowMs;
+    await db.batch([
     db.prepare("DELETE FROM order_events WHERE ts < ?").bind(now - windowMs * 4),
     db.prepare("DELETE FROM trades WHERE ts < ?").bind(now - windowMs * 4),
     db.prepare("DELETE FROM orders WHERE status != 'Active' AND last_updated < ?").bind(now - windowMs * 8),
-  ]);
+    ]);
+  }
 
   return stats;
 }

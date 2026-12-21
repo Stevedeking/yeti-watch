@@ -105,40 +105,62 @@ export async function openWalls(env, { threshold, now = Date.now() }) {
 }
 
 /**
- * Completed wall levels inside the rolling window, bucketed by the price frozen
- * at completion. Ranked by volume (not recency) so the list covers the whole
- * window instead of the last minute of churn.
+ * Completed wall-sized orders inside the rolling window, grouped by the price
+ * frozen at completion and ranked by volume (not recency), so the list covers the
+ * whole window instead of the last minute of churn.
+ *
+ * Qualification is PER ORDER (>= side threshold) and the buckets use exactly the
+ * same rules as summary(), so the totals below reconcile with the headline.
  */
 export async function wallHistory(env, { threshold, windowMs, now = Date.now(), limit = 40 }) {
+  const minRest = n(env.MIN_REST_MS, 10000);
+  const where = `status IN ('Canceled', 'Filled')
+        AND completed_at >= ?
+        AND original_quantity >= ${THR}`;
+  const buckets = `
+            SUM(original_quantity) AS total_qty,
+            SUM(fill_eff)          AS filled_qty,
+            SUM(CASE WHEN status = 'Canceled' AND fill_eff > 0
+                     THEN original_quantity - fill_eff ELSE 0 END) AS cx_partial,
+            SUM(CASE WHEN status = 'Canceled' AND fill_eff = 0 AND full_life = 1 AND saw_active = 1
+                      AND (completed_at - first_seen) >= ?
+                     THEN original_quantity ELSE 0 END) AS cx_no_fill,
+            SUM(CASE WHEN status = 'Canceled' AND fill_eff = 0 AND full_life = 1 AND saw_active = 1
+                      AND (completed_at - first_seen) < ?
+                     THEN original_quantity ELSE 0 END) AS cx_fast,
+            SUM(CASE WHEN status = 'Canceled' AND fill_eff = 0 AND (full_life = 0 OR saw_active = 0)
+                     THEN original_quantity ELSE 0 END) AS cx_unverified`;
+  const since = now - windowMs;
+
   const { results } = await env.DB.prepare(
     `${ORDERS_WITH_FILLS}
      SELECT side,
-            cancel_price AS price,
+            COALESCE(cancel_price, last_price) AS price,
             COUNT(*)     AS orders_observed,
-            SUM(original_quantity) AS total_qty,
             MAX(original_quantity) AS max_order,
-            SUM(fill_eff)          AS filled_qty,
-            SUM(CASE WHEN fill_eff > 0
-                     THEN original_quantity - fill_eff ELSE 0 END) AS cx_partial,
-            SUM(CASE WHEN fill_eff = 0 AND full_life = 1 AND saw_active = 1
-                     THEN original_quantity ELSE 0 END) AS cx_no_fill,
-            SUM(CASE WHEN fill_eff = 0 AND (full_life = 0 OR saw_active = 0)
-                     THEN original_quantity ELSE 0 END) AS cx_unverified,
-            SUM(remaining_quantity) AS rest_open,
+            ${buckets},
             MAX(completed_at) AS last_change,
             MIN(completed_at) AS first_change,
             COUNT(*) OVER () AS total_levels
        FROM o
-      WHERE status IN ('Canceled', 'Filled')
-        AND completed_at >= ?
-        AND cancel_price IS NOT NULL
-      GROUP BY side, cancel_price
-     HAVING SUM(original_quantity) >= ${THR}
+      WHERE ${where}
+      GROUP BY side, COALESCE(cancel_price, last_price)
       ORDER BY total_qty DESC
       LIMIT ?`
   )
-    .bind(now - windowMs, threshold.ask, threshold.bid, limit)
+    .bind(minRest, minRest, since, threshold.ask, threshold.bid, limit)
     .all();
+
+  // totals over ALL qualifying orders (not just the rows shown), so they can be
+  // compared directly with /api/summary
+  const t = await env.DB.prepare(
+    `${ORDERS_WITH_FILLS}
+     SELECT COUNT(*) AS orders, ${buckets}
+       FROM o
+      WHERE ${where}`
+  )
+    .bind(minRest, minRest, since, threshold.ask, threshold.bid)
+    .first();
 
   const rows = (results || []).map((r) => ({
     side: r.side,
@@ -149,6 +171,7 @@ export async function wallHistory(env, { threshold, windowMs, now = Date.now(), 
     filledQuantity: n(r.filled_qty),
     cancelledPartial: n(r.cx_partial),
     cancelledNoFill: n(r.cx_no_fill),
+    cancelledFast: n(r.cx_fast),
     cancelledUnverified: n(r.cx_unverified),
     lastChange: n(r.last_change),
     firstChange: n(r.first_change),
@@ -160,6 +183,15 @@ export async function wallHistory(env, { threshold, windowMs, now = Date.now(), 
     spanMs: rows.length
       ? Math.max(...rows.map((r) => r.lastChange)) - Math.min(...rows.map((r) => r.firstChange))
       : 0,
+    totals: {
+      orders: n(t?.orders),
+      totalQuantity: n(t?.total_qty),
+      filledQuantity: n(t?.filled_qty),
+      cancelledNoFill: n(t?.cx_no_fill),
+      cancelledFast: n(t?.cx_fast),
+      cancelledPartial: n(t?.cx_partial),
+      cancelledUnverified: n(t?.cx_unverified),
+    },
   };
 }
 
@@ -198,13 +230,19 @@ export async function summary(env, { threshold, windowMs, now = Date.now() }) {
        SUM(CASE WHEN status = 'Canceled' AND fill_eff = 0
                  AND (full_life = 0 OR saw_active = 0)
                 THEN original_quantity ELSE 0 END) AS cx_unverified,
+       COUNT(CASE WHEN status = 'Canceled' AND fill_eff = 0
+                 AND (full_life = 0 OR saw_active = 0) THEN 1 END) AS cx_unverified_orders,
+       SUM(CASE WHEN status = 'Canceled' AND fill_eff = 0 AND full_life = 1 AND saw_active = 1
+                 AND (completed_at - first_seen) < ?
+                THEN original_quantity ELSE 0 END) AS cx_fast,
+       COUNT(CASE WHEN status = 'Canceled' THEN 1 END) AS cancels_total_orders,
        COUNT(*) AS completed
      FROM o
     WHERE status IN ('Canceled', 'Filled')
       AND completed_at >= ?
       AND original_quantity >= ${THR.replace("side", "o.side")}`
   )
-    .bind(minRest, minRest, sustained, sustained, now - windowMs, threshold.ask, threshold.bid)
+    .bind(minRest, minRest, sustained, sustained, minRest, now - windowMs, threshold.ask, threshold.bid)
     .first();
 
   const walls = await openWalls(env, { threshold, now });
@@ -235,6 +273,14 @@ export async function summary(env, { threshold, windowMs, now = Date.now() }) {
     filledBeforeCancel: n(totals?.filled_before_cancel, 0),
     // cancelled with nothing filled, but we didn't witness the full life
     cancelledUnverified: n(totals?.cx_unverified, 0),
+    // order counts, so "0 unverified" can be told apart from "bucket not filling":
+    // if cancelOrders > 0 and unverifiedOrders = 0, every wall-sized cancel in the
+    // window was watched from placement.
+    cancelledUnverifiedOrders: n(totals?.cx_unverified_orders, 0),
+    cancelOrders: n(totals?.cancels_total_orders, 0),
+    // cancelled with no fill but gone in under minRestMs: not counted as a bluff
+    cancelledFast: n(totals?.cx_fast, 0),
+    serverNow: now,
   };
 }
 

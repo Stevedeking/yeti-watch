@@ -74,7 +74,7 @@ body {
   align-items: center;
   justify-content: space-between;
   gap: 24px;
-  padding-bottom: 24px;
+  padding-bottom: 0;
 }
 
 .market-title h1 {
@@ -532,6 +532,11 @@ body {
     grid-column: 1;
   }
 
+  /* the grid gap already separates the title from the metric below it */
+  .market-header {
+    margin-bottom: -8px;
+  }
+
   .orderbook-panel {
     grid-column: 1;
     grid-row: auto;
@@ -751,4 +756,23 @@ body {
   font-size: 13px;
   color: var(--muted);
   padding: 4px 2px 0;
+}
+
+.wall-meta-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.wall-toggle {
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink);
+  background: transparent;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  padding: 4px 10px;
+  cursor: pointer;
 }

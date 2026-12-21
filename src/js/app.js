@@ -180,6 +180,9 @@ let marketBusy = false;
 let lifecycleBusy = false;
 let lifecyclePolls = 0;
 let latestBook = null;
+let showAllOpen = false;          // open-wall list: top 6 by default, all on request
+const OPEN_PREVIEW = 6;
+const OPEN_MAX = 30;
 
 let serverMode = false;
 let serverSummary = null;
@@ -433,8 +436,8 @@ async function fetchServerData() {
   // Gate all retries — previously this only throttled when serverMode was
   // true, so a static deployment re-probed /api on every 3s poll.
   if (!SERVER_API) return;
-  // keep a working server view fresh (15s); otherwise probe less often
-  if (Date.now() - serverTriedAt < (serverMode ? 15 * 1000 : SERVER_RETRY_MS)) return;
+  // keep a working server view fresh (the ticker updates it every ~5s)
+  if (Date.now() - serverTriedAt < (serverMode ? 4 * 1000 : SERVER_RETRY_MS)) return;
 
   serverTriedAt = Date.now();
 
@@ -903,7 +906,7 @@ function viewFromServer(sum, walls) {
 
   levels.sort((a, b) => b.qty - a.qty);
 
-  const open = levels.slice(0, 6).map(l => {
+  const open = levels.slice(0, showAllOpen ? OPEN_MAX : OPEN_PREVIEW).map(l => {
     const w = srv.get(priceKey(l.side, l.price));
     const tracked = w && w.trackedOrders > 0;
 
@@ -943,6 +946,7 @@ function viewFromServer(sum, walls) {
     source: 'server',
     asOf: liveOk ? latestBook.ts : (sum.asOf ?? walls.asOf ?? null),
     open,
+    openTotal: levels.length,
     history,
     historyMeta: {
       shown: history.length,
@@ -955,6 +959,8 @@ function viewFromServer(sum, walls) {
       sustainedMs: sum.sustainedMs,
       cancelledPartial: sum.cancelledPartial,
       cancelledUnverified: sum.cancelledUnverified || 0,
+      cancelOrders: sum.cancelOrders,
+      unverifiedOrders: sum.cancelledUnverifiedOrders,
       openWalls: liveOk ? levels.length : sum.openWalls,
       ordersTracked: null,
       mid: sum.midPrice,
@@ -977,7 +983,7 @@ function viewFromLocal() {
 
   levels.sort((a, b) => b.qty - a.qty);
 
-  const open = levels.slice(0, 6).map(l => {
+  const open = levels.slice(0, showAllOpen ? OPEN_MAX : OPEN_PREVIEW).map(l => {
     const g = groups.get(priceKey(l.side, l.price));
     const trackedQty = g ? g.openQty : 0;
 
@@ -1016,6 +1022,7 @@ function viewFromLocal() {
     source: 'local',
     asOf: latestBook ? latestBook.ts : null,
     open,
+    openTotal: levels.length,
     history,
     headline: {
       ...totals,
@@ -1089,6 +1096,31 @@ function renderWalls(view) {
 
   elements.wallList.innerHTML = '';
 
+  if (view.openTotal > 0) {
+    const bar = document.createElement('div');
+    bar.className = 'wall-meta wall-meta-row';
+
+    const label = document.createElement('span');
+    label.textContent = view.open.length < view.openTotal
+      ? `Open walls: ${view.open.length} largest of ${view.openTotal}`
+      : `Open walls: all ${view.openTotal}`;
+    bar.appendChild(label);
+
+    if (view.openTotal > OPEN_PREVIEW) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'wall-toggle';
+      btn.textContent = showAllOpen ? `Show top ${OPEN_PREVIEW}` : `Show all ${Math.min(view.openTotal, OPEN_MAX)}`;
+      btn.addEventListener('click', () => {
+        showAllOpen = !showAllOpen;
+        renderAll({ force: true });
+      });
+      bar.appendChild(btn);
+    }
+
+    elements.wallList.appendChild(bar);
+  }
+
   view.open.forEach(w => {
     const lines = [
       `Price: ${formatPrice(w.price)}`,
@@ -1127,8 +1159,8 @@ function renderWalls(view) {
     const m = view.historyMeta;
     const note = document.createElement('p');
     note.className = 'wall-meta';
-    note.textContent = `Top ${m.shown} of ${m.levels} price levels by volume`
-      + (m.spanMs ? ` · cancellations spread over ${Math.max(1, Math.round(m.spanMs / 60000))} min` : '');
+    note.textContent = `Wall history, last 30 min: top ${m.shown} of ${m.levels} price levels by volume`
+      + (m.spanMs ? ` · spread over ${Math.max(1, Math.round(m.spanMs / 60000))} min` : '');
     elements.wallList.appendChild(note);
   }
 
@@ -1185,7 +1217,7 @@ function renderWalls(view) {
   if (overflow > 24 && !elements.wallList.querySelector('.wall-more')) {
     const more = document.createElement('span');
     more.className = 'wall-more';
-    more.textContent = 'Scroll for more walls';
+    more.textContent = view.history.length ? 'Scroll for wall history' : 'Scroll for more walls';
     elements.wallList.appendChild(more);
   }
 
@@ -1225,6 +1257,9 @@ function renderHeadline(view) {
     // show how much of it rested long enough to look like a real wall
     if (Number.isFinite(sus)) parts.push(`${compact(sus)} SUI rested ${susS}s+`);
     if (unverified > 0) parts.push(`${compact(unverified)} SUI unverified`);
+    else if (Number(h.cancelOrders) > 0 && Number(h.unverifiedOrders) === 0) {
+      parts.push('every cancel watched from placement');
+    }
 
     elements.trustNote.textContent = parts.join(' · ');
   }
@@ -1264,6 +1299,8 @@ function renderStatusBanner() {
   }
 
   elements.banner.hidden = true;
+  elements.banner.textContent = '';
+  delete elements.banner.dataset.state;
 }
 
 function renderAll({ force = false } = {}) {
@@ -1275,7 +1312,9 @@ function renderAll({ force = false } = {}) {
     Math.round(view.headline.cancelledUnverified || 0),
     view.headline.openWalls,
     view.headline.ordersTracked,
-    view.open.slice(0, 6).map(w => [w.side, w.price, Math.round(w.qty), w.trackedOrders, Math.round(w.trackedQty)]),
+    showAllOpen,
+    view.openTotal,
+    view.open.map(w => [w.side, w.price, Math.round(w.qty), w.trackedOrders, Math.round(w.trackedQty), w.untracked || '']),
     view.history.map(hv => [hv.side, hv.price, hv.n, Math.round(hv.orig), Math.round(hv.filled), Math.round(hv.cxNoFill), Math.round(hv.cxUnverified)])
   ]);
 

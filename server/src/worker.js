@@ -19,6 +19,69 @@ const json = (data, { status = 200, maxAge = 5 } = {}) =>
     },
   });
 
+async function recordError(env, err) {
+  console.error("yeti ingest failed", String(err));
+  try {
+    await env.DB.prepare(
+      "INSERT INTO meta (key, value) VALUES ('last_error', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value"
+    )
+      .bind(JSON.stringify({ at: Date.now(), message: String(err && err.stack ? err.stack : err).slice(0, 1500) }))
+      .run();
+  } catch (e) {
+    console.error("yeti could not persist error", String(e));
+  }
+}
+
+// ── Ticker ──────────────────────────────────────────────────────────────────
+// Cron triggers cannot run more than once a minute. A Durable Object alarm can,
+// so one object ("main") re-arms its own alarm every TICK_MS and runs the same
+// ingest each time. The once-a-minute cron stays as a watchdog: it re-arms the
+// alarm if it ever stopped, and runs ingest itself if the ticker has gone quiet.
+export class Ticker {
+  constructor(state, env) {
+    this.state = state;
+    this.env = env;
+  }
+
+  tickMs() {
+    // TICK_MS=0 switches the ticker off (cron-only mode)
+    const t = n(this.env.TICK_MS, 5000);
+    return t <= 0 ? 0 : Math.max(2000, t);
+  }
+
+  async fetch(req) {
+    const url = new URL(req.url);
+    if (url.pathname !== "/ensure") return new Response("not found", { status: 404 });
+
+    const tick = this.tickMs();
+    const next = await this.state.storage.getAlarm();
+    if (tick > 0 && next === null) await this.state.storage.setAlarm(Date.now() + 500);
+    if (tick === 0 && next !== null) await this.state.storage.deleteAlarm();
+    return new Response(JSON.stringify({ tickMs: tick, armed: tick > 0, nextAlarm: next }), {
+      headers: { "content-type": "application/json" },
+    });
+  }
+
+  async alarm() {
+    const started = Date.now();
+    const tick = this.tickMs();
+    try {
+      const stats = await ingest(this.env);
+      if (stats && (stats.events || stats.truncated || !stats.complete)) {
+        console.log("yeti tick", JSON.stringify(stats));
+      }
+    } catch (err) {
+      await recordError(this.env, err);
+    } finally {
+      // always re-arm, even after a failure, or the ticker would die silently
+      if (tick > 0) {
+        const wait = Math.max(500, tick - (Date.now() - started));
+        await this.state.storage.setAlarm(Date.now() + wait);
+      }
+    }
+  }
+}
+
 function apiParams(env, url) {
   // ?threshold=N overrides both sides; otherwise sell and buy have their own
   // defaults (5,000 / 10,000 SUI), matching what the page advertises.
@@ -32,6 +95,18 @@ function apiParams(env, url) {
 }
 
 async function handleApi(req, env, url) {
+  // read-only API: nothing here accepts a body, so refuse anything but GET/HEAD
+  if (req.method !== "GET" && req.method !== "HEAD") {
+    return new Response(JSON.stringify({ error: "method not allowed" }), {
+      status: 405,
+      headers: {
+        allow: "GET, HEAD",
+        "content-type": "application/json; charset=utf-8",
+        "cache-control": "no-store",
+      },
+    });
+  }
+
   const params = apiParams(env, url);
 
   switch (url.pathname) {
@@ -52,6 +127,7 @@ async function handleApi(req, env, url) {
         history: hist.rows,
         historyLevels: hist.totalLevels,
         historySpanMs: hist.spanMs,
+        historyTotals: hist.totals,
       });
     }
 
@@ -72,7 +148,7 @@ async function handleApi(req, env, url) {
       let lastError = null;
       try { lastError = errRow ? JSON.parse(errRow.value) : null; } catch { /* ignore */ }
       return json(
-        { ok: age < 180000, lastIngestOkAt: ok || null, ageMs: ok ? age : null, lastError },
+        { ok: age < 180000, lastIngestOkAt: ok || null, ageMs: ok ? age : null, tickMs: n(env.TICK_MS, 5000), lastError },
         { status: age < 180000 ? 200 : 503, maxAge: 0 }
       );
     }
@@ -122,24 +198,32 @@ export default {
     return new Response(res.body, { status: res.status, headers });
   },
 
-  // F-05/F-06: one central ingest per minute, shared by every visitor
+  // Cron is now the watchdog (and the whole collector if TICK_MS=0 or no ticker).
   async scheduled(event, env, ctx) {
     ctx.waitUntil(
-      ingest(env).then(
-        (s) => console.log("yeti ingest", JSON.stringify(s)),
-        async (err) => {
-          console.error("yeti ingest failed", String(err));
+      (async () => {
+        const ticking = env.TICKER && n(env.TICK_MS, 5000) > 0;
+
+        if (ticking) {
           try {
-            await env.DB.prepare(
-              "INSERT INTO meta (key, value) VALUES ('last_error', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value"
-            )
-              .bind(JSON.stringify({ at: Date.now(), message: String(err && err.stack ? err.stack : err).slice(0, 1500) }))
-              .run();
-          } catch (e) {
-            console.error("yeti could not persist error", String(e));
+            const stub = env.TICKER.get(env.TICKER.idFromName("main"));
+            await stub.fetch("https://ticker/ensure");
+          } catch (err) {
+            await recordError(env, err);
           }
+          // ticker healthy? then nothing else to do
+          const row = await env.DB.prepare("SELECT value FROM meta WHERE key = 'last_ok'").first();
+          const last = row ? n(row.value, 0) : 0;
+          if (Date.now() - last < 90000) return;
         }
-      )
+
+        try {
+          const s = await ingest(env);
+          console.log("yeti ingest", JSON.stringify(s));
+        } catch (err) {
+          await recordError(env, err);
+        }
+      })()
     );
   },
 };
