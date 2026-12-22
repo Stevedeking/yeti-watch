@@ -57,17 +57,17 @@ body {
 .brand {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 14px;
   color: var(--ink);
   text-decoration: none;
-  font-size: 18px;
+  font-size: 28px;
   font-weight: 800;
-  letter-spacing: -0.6px;
+  letter-spacing: -1px;
 }
 
 .brand-mascot {
-  width: 38px;
-  height: 38px;
+  width: 60px;
+  height: 60px;
   object-fit: contain;
 }
 
@@ -616,12 +616,14 @@ body {
   }
 
   .brand {
-    font-size: 16px;
+    gap: 11px;
+    font-size: 23px;
+    letter-spacing: -0.8px;
   }
 
   .brand-mascot {
-    width: 32px;
-    height: 32px;
+    width: 48px;
+    height: 48px;
   }
 
   .market-header {
@@ -796,4 +798,78 @@ body {
   font-size: 12px;
   line-height: 1.45;
   color: var(--muted);
+}
+
+/* Collapsible glossary for the wall terms */
+.glossary {
+  margin: 0 0 16px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+}
+
+.glossary summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 44px;              /* comfortable tap target */
+  padding: 10px 14px;
+  color: var(--ink);
+  font-size: 14px;
+  font-weight: 700;
+  cursor: pointer;
+  list-style: none;
+}
+
+.glossary summary::-webkit-details-marker {
+  display: none;
+}
+
+.glossary summary::after {
+  content: '';
+  flex: none;
+  width: 8px;
+  height: 8px;
+  margin-right: 4px;
+  border-right: 2px solid var(--muted);
+  border-bottom: 2px solid var(--muted);
+  transform: rotate(45deg);
+  transition: transform 0.15s ease;
+}
+
+.glossary[open] summary::after {
+  transform: rotate(-135deg);
+}
+
+.glossary summary:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  border-radius: 12px;
+}
+
+.glossary-body {
+  margin: 0;
+  padding: 2px 14px 14px;
+  border-top: 1px solid var(--line);
+}
+
+.glossary-body dt {
+  margin: 14px 0 3px;
+  color: var(--ink);
+  font-size: 13px;
+  font-weight: 700;
+}
+
+.glossary-body dd {
+  margin: 0;
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .glossary summary::after {
+    transition: none;
+  }
 }

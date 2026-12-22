@@ -136,6 +136,42 @@
           Price levels flagged above 5,000 SUI (sell) / 10,000 SUI (buy).
         </p>
 
+        <details class="glossary">
+          <summary>What do these terms mean?</summary>
+
+          <dl class="glossary-body">
+            <dt>Wall</dt>
+            <dd>A price level with a very large amount of SUI waiting to trade: 5,000 SUI or more on the sell side, 10,000 SUI or more on the buy side. An <strong>open wall</strong> is one that is on the book right now.</dd>
+
+            <dt>Cancelled, no fill (a bluff)</dt>
+            <dd>A wall-sized order that Yeti watched from the moment it was placed. It sat on the book for at least 10 seconds, then was cancelled without any of it trading.</dd>
+
+            <dt>Rested 60s+</dt>
+            <dd>The part of those bluffs that stayed on the book for a full minute or more. Orders replaced every few seconds are often market makers re-quoting, so this is the stricter number.</dd>
+
+            <dt>Cancelled after partial fills</dt>
+            <dd>Some of the order traded before the rest was cancelled, so it was not a pure bluff.</dd>
+
+            <dt>Cancelled, history unverified</dt>
+            <dd>The order was cancelled with no fill seen, but Yeti did not see it being placed, so it can't be called a bluff for sure.</dd>
+
+            <dt>Executed</dt>
+            <dd>The amount of the order that actually traded.</dd>
+
+            <dt>Tracked liquidity coverage</dt>
+            <dd>How much of the amount on the book at this price Yeti has individual orders for. Low coverage means the wall was placed before Yeti started watching, or is brand new. If tracked orders add up to more than the book shows, some have probably just been cancelled.</dd>
+
+            <dt>% from the mid price</dt>
+            <dd>How far the wall sits from the middle of the best buy and sell prices. Far-away walls are less likely to trade soon.</dd>
+
+            <dt>Mid price and spread</dt>
+            <dd>The mid price is halfway between the best buy and best sell. The spread is the gap between them; bps means hundredths of a percent.</dd>
+
+            <dt>Last 30 min</dt>
+            <dd>History and totals cover the last 30 minutes. Older orders drop out.</dd>
+          </dl>
+        </details>
+
         <div id="wall-list" class="wall-list">
           <p class="book-loading">
             Watching for large orders...
