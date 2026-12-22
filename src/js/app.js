@@ -73,6 +73,8 @@ const ENABLE_TRADES = false;
 const $ = id => document.getElementById(id);
 
 const elements = {
+  bookNote: $('book-note'),
+  srStatus: $('sr-status'),
   price: $('mid-price'),
   priceAsOf: $('price-asof'),
   asks: $('asks'),
@@ -181,7 +183,14 @@ let marketBusy = false;
 let lifecycleBusy = false;
 let lifecyclePolls = 0;
 let latestBook = null;
-let showAllOpen = false;          // open-wall list: top 6 by default, all on request
+let showAllOpen = false;
+let serverBook = null;            // book that arrives inside /api/state
+let serverBookAt = 0;
+let openWallKeys = new Set();     // hysteresis memory for the open-wall list
+let lastAnnounceAt = 0;
+const WALL_EXIT_RATIO = 0.8;      // a wall leaves the list below 80% of its threshold
+const SERVER_POLL_MS = 5000;      // matches the server's ~5s tick
+const ANNOUNCE_EVERY_MS = 60 * 1000;          // open-wall list: top 6 by default, all on request
 const OPEN_PREVIEW = 6;
 const OPEN_MAX = 30;
 
@@ -397,20 +406,12 @@ async function fetchMarketBook() {
   // polling the indexer directly.
   let raw;
 
-  if (serverMode) {
-    try {
-      const proxied = await server('/book');
-
-      if (proxied && Array.isArray(proxied.asks) && proxied.asks.length) {
-        raw = {
-          asks: proxied.asks.map(l => [l.price, l.quantity]),
-          bids: proxied.bids.map(l => [l.price, l.quantity]),
-          timestamp: proxied.fetchedAt
-        };
-      }
-    } catch {
-      /* fall through to the indexer */
-    }
+  if (serverMode && serverBook && Date.now() - serverBookAt < 15000) {
+    raw = {
+      asks: serverBook.asks.map(l => [l.price, l.quantity]),
+      bids: serverBook.bids.map(l => [l.price, l.quantity]),
+      timestamp: serverBook.fetchedAt
+    };
   }
 
   if (!raw) raw = await indexer(`/orderbook/${POOL}?level=2&depth=${BOOK_DEPTH}`);
@@ -438,15 +439,23 @@ async function fetchServerData() {
   // true, so a static deployment re-probed /api on every 3s poll.
   if (!SERVER_API) return;
   // keep a working server view fresh (the ticker updates it every ~5s)
-  if (Date.now() - serverTriedAt < (serverMode ? 4 * 1000 : SERVER_RETRY_MS)) return;
+  if (Date.now() - serverTriedAt < (serverMode ? SERVER_POLL_MS - 500 : SERVER_RETRY_MS)) return;
 
   serverTriedAt = Date.now();
 
   try {
-    const [summary, walls] = await Promise.all([
-      server('/summary'),
-      server('/walls')
-    ]);
+    // ONE request for summary + walls + book (was three), so each open tab costs a
+    // third of the Worker requests
+    const state = await server('/state');
+    const summary = state && state.summary;
+    const walls = state && state.walls;
+
+    if (!summary || !walls) throw new Error('incomplete /state');
+
+    if (state.book && Array.isArray(state.book.asks) && state.book.asks.length) {
+      serverBook = state.book;
+      serverBookAt = Date.now();
+    }
 
     if (!summary || typeof summary.cancelledNoFill !== 'number') {
       throw new Error('no server summary');
@@ -887,6 +896,50 @@ function historyLabel(h) {
   return ['Historical activity', 'wall-active'];
 }
 
+// Wall levels from the live book, with hysteresis: a level enters at the threshold
+// but only leaves below 80% of it. A level hovering around 10,000 SUI used to flip
+// in and out every few seconds, so the "open walls" count jumped around.
+function wallLevelsFromBook() {
+  const out = [];
+  const next = new Set();
+
+  for (const side of ['asks', 'bids']) {
+    latestBook[side].forEach((l, rank) => {
+      const k = priceKey(side, l.price);
+      const min = WALL_MIN[side];
+
+      if (l.quantity >= min || (openWallKeys.has(k) && l.quantity >= min * WALL_EXIT_RATIO)) {
+        out.push({ side, price: l.price, qty: l.quantity, rank });
+        next.add(k);
+      }
+    });
+  }
+
+  openWallKeys = next;
+  return out;
+}
+
+function bookMid() {
+  if (!latestBook || !latestBook.asks.length || !latestBook.bids.length) return null;
+  return (latestBook.asks[0].price + latestBook.bids[0].price) / 2;
+}
+
+// distance from the mid price, as a percentage, plus whether the level sits beyond
+// the rows the order book table actually shows
+function wallPlacement(side, price, rank) {
+  const mid = bookMid();
+  return {
+    distPct: mid ? Math.abs(price - mid) / mid * 100 : null,
+    rank: Number.isFinite(rank) ? rank : null,
+    beyondTable: Number.isFinite(rank) ? rank >= DEPTH : false
+  };
+}
+
+// Tracked can exceed what is on the book when an order was cancelled or filled but
+// its event hasn't arrived yet. Capping that at 100% read as "fully covered".
+const exceedsBook = (trackedQty, bookQty) => trackedQty > bookQty * 1.05;
+
+
 function viewFromServer(sum, walls) {
   // Open walls come from the LIVE book (refreshed every few seconds) with the
   // server's per-order tracking joined on by price. The server snapshot is up to a
@@ -897,12 +950,9 @@ function viewFromServer(sum, walls) {
   const liveOk = latestBook && lastMarketOkAt && (Date.now() - lastMarketOkAt) < 20000;
 
   const levels = liveOk
-    ? ['asks', 'bids'].flatMap(side =>
-      latestBook[side]
-        .filter(l => l.quantity >= WALL_MIN[side])
-        .map(l => ({ side, price: l.price, qty: l.quantity })))
+    ? wallLevelsFromBook()
     : (walls.open || []).map(w => ({
-      side: w.side === 'ask' ? 'asks' : 'bids', price: w.price, qty: w.bookQuantity
+      side: w.side === 'ask' ? 'asks' : 'bids', price: w.price, qty: w.bookQuantity, rank: w.rank
     }));
 
   levels.sort((a, b) => b.qty - a.qty);
@@ -910,15 +960,18 @@ function viewFromServer(sum, walls) {
   const open = levels.slice(0, showAllOpen ? OPEN_MAX : OPEN_PREVIEW).map(l => {
     const w = srv.get(priceKey(l.side, l.price));
     const tracked = w && w.trackedOrders > 0;
+    const exceeds = tracked && exceedsBook(w.trackedQuantity, l.qty);
 
     return {
       side: l.side,
       price: l.price,
       qty: l.qty,
+      ...wallPlacement(l.side, l.price, l.rank),
       trackedOrders: tracked ? w.trackedOrders : 0,
       trackedQty: tracked ? w.trackedQuantity : 0,
-      coveragePct: tracked && l.qty > 0
-        ? Math.min(100, Math.round((w.trackedQuantity / l.qty) * 100)) : 0,
+      trackedExceedsBook: Boolean(exceeds),
+      coveragePct: tracked && !exceeds && l.qty > 0
+        ? Math.min(100, Math.round((w.trackedQuantity / l.qty) * 100)) : null,
       oldestActiveAt: tracked ? w.oldestActiveAt : null,
       // no tracked orders: either brand new (not in the server snapshot yet) or
       // already resting before Yeti began watching. Say which, not a blank card.
@@ -975,12 +1028,7 @@ function viewFromServer(sum, walls) {
 function viewFromLocal() {
   const groups = groupOrders();
 
-  const levels = latestBook
-    ? ['asks', 'bids'].flatMap(side =>
-      latestBook[side]
-        .filter(l => l.quantity >= WALL_MIN[side])
-        .map(l => ({ side, price: l.price, qty: l.quantity })))
-    : [];
+  const levels = latestBook ? wallLevelsFromBook() : [];
 
   levels.sort((a, b) => b.qty - a.qty);
 
@@ -993,8 +1041,11 @@ function viewFromLocal() {
       price: l.price,
       qty: l.qty,
       trackedOrders: g ? g.open : 0,
+      ...wallPlacement(l.side, l.price, l.rank),
       trackedQty,
-      coveragePct: l.qty > 0 ? Math.min(100, Math.round((trackedQty / l.qty) * 100)) : 0,
+      trackedExceedsBook: Boolean(g && exceedsBook(trackedQty, l.qty)),
+      coveragePct: l.qty > 0 && !(g && exceedsBook(trackedQty, l.qty))
+        ? Math.min(100, Math.round((trackedQty / l.qty) * 100)) : null,
       oldestActiveAt: g && Number.isFinite(g.openFirst) ? g.openFirst : null
     };
   });
@@ -1128,9 +1179,16 @@ function renderWalls(view) {
       `On the book: ${formatQty(w.qty)} SUI`
     ];
 
+    if (Number.isFinite(w.distPct)) {
+      lines.push(`${w.distPct.toFixed(2)}% from the mid price`
+        + (w.beyondTable ? `, outside the ${DEPTH} levels shown in the order book` : ''));
+    }
+
     if (w.trackedOrders > 0) {
       lines.push(`Orders Yeti saw here: ${w.trackedOrders} active (${formatQty(w.trackedQty)} SUI still open)`);
-      lines.push(`Tracked liquidity coverage: ${w.coveragePct}%`);
+      lines.push(w.trackedExceedsBook
+        ? 'Coverage unclear: tracked orders add up to more than the book shows (some were probably just cancelled)'
+        : `Tracked liquidity coverage: ${w.coveragePct}%`);
     } else if (w.untracked === 'new') {
       lines.push('New on the book: appeared since the last server update');
       lines.push('Age: under a minute');
@@ -1431,6 +1489,19 @@ function renderOrderBook(book) {
     })}`;
   }
 
+  if (elements.bookNote) {
+    elements.bookNote.textContent =
+      `Showing the nearest ${DEPTH} levels per side. The indexer returns ${book.asks.length} sell / `
+      + `${book.bids.length} buy levels, so walls further out than that are not detected.`;
+  }
+
+  // screen readers: announce the price once a minute, not on every refresh
+  if (elements.srStatus && Date.now() - lastAnnounceAt > ANNOUNCE_EVERY_MS) {
+    lastAnnounceAt = Date.now();
+    elements.srStatus.textContent =
+      `Mid price ${formatPrice(mid)} USDC, spread ${formatBps(bestAsk - bestBid, mid)}.`;
+  }
+
   renderSide(
     elements.asks,
     [...book.asks].sort((a, b) => a.price - b.price).slice(0, DEPTH).reverse(),
@@ -1452,7 +1523,7 @@ async function fetchMarketData() {
   marketBusy = true;
 
   try {
-    await fetchServerData();
+    if (serverTriedAt === 0) await fetchServerData();   // first probe; later ones run on their own timer
 
     latestBook = await fetchMarketBook();
     lastMarketOkAt = Date.now();
@@ -1475,8 +1546,6 @@ async function fetchLifecycleData() {
   lifecycleBusy = true;
 
   try {
-    await fetchServerData();
-
     const r = await fetchAndProcessLifecycle(Math.floor(Date.now() / 1000));
 
     lifecyclePolls++;
@@ -1540,6 +1609,7 @@ function startPolling() {
 
   pollTimers = [
     setInterval(fetchMarketData, MARKET_POLL_MS),
+    setInterval(fetchServerData, SERVER_POLL_MS),
     setInterval(() => storageReady && fetchLifecycleData(), LIFECYCLE_POLL_MS),
     setInterval(renderAll, 4000),
     setInterval(tickAges, TICK_MS),

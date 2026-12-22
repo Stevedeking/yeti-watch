@@ -9,7 +9,9 @@
   "assets": {
     "directory": "./dist",
     "binding": "ASSETS",
-    "run_worker_first": true,
+    // only /api/* runs the Worker; static files are served free and never count against
+    // the Worker request limit
+    "run_worker_first": ["/api/*"],
     "not_found_handling": "single-page-application"
   },
 
@@ -44,6 +46,8 @@
     "WALL_THRESHOLD_BID": "10000",
     "SUSTAINED_MS": "60000",
     "TICK_MS": "5000",
+    "RATE_BURST": "50",
+    "RATE_PER_SEC": "4",
     "MIN_REST_MS": "10000",
     "WINDOW_MS": "1800000",
     "MIN_TRACK": "25"

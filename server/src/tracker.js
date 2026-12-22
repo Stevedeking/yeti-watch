@@ -35,6 +35,7 @@ export class Tracker {
     this.bookFetchedAt = null;
     this.cursor = null;
     this.trackingSince = null;
+    this.openKeys = new Set();     // wall levels currently open (hysteresis memory)
     this.lastOkAt = null;
     this.ticks = 0;
   }
@@ -175,6 +176,7 @@ export class Tracker {
       cfg: this.cfg,
       now,
       trackingSince: this.trackingSince,
+      openKeys: this.openKeys,
       lastOkAt: this.lastOkAt,
       tick: { ...tick, ticks: this.ticks, ordersTracked: this.orders.size, tradesTracked: this.trades.size },
     });

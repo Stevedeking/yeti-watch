@@ -21,17 +21,27 @@ function parseSide(levels, ascending) {
 
 export function parseBook(raw, fetchedAt) {
   if (!raw) return null;
+  const asks = parseSide(raw.asks, true);
+  const bids = parseSide(raw.bids, false);
   return {
-    asks: parseSide(raw.asks, true),
-    bids: parseSide(raw.bids, false),
+    asks,
+    bids,
     fetchedAt,
     ts: n(raw.timestamp),
+    // the indexer caps depth; say so rather than letting it look like the whole book
+    levels: { asks: asks.length, bids: bids.length },
+    limited: true,
   };
 }
 
 const thresholdFor = (thr, side) => (side === "ask" ? thr.ask : thr.bid);
 
-export function buildSnapshot({ orders, trades, book, cfg, now, trackingSince, lastOkAt, tick }) {
+// A level enters the wall list at the threshold but only leaves below 80% of it.
+// Without this, a level hovering around 10,000 SUI flipped in and out every few
+// seconds and the "open walls" count jumped around.
+export const WALL_EXIT_RATIO = 0.8;
+
+export function buildSnapshot({ orders, trades, book, cfg, now, trackingSince, lastOkAt, tick, openKeys = new Set() }) {
   const { threshold, windowMs, minRest, sustained } = cfg;
   const since = now - windowMs;
 
@@ -133,29 +143,49 @@ export function buildSnapshot({ orders, trades, book, cfg, now, trackingSince, l
     coverage.set(k, c);
   }
 
-  const open = book
-    ? [
-        ...book.asks.filter((l) => l.quantity >= threshold.ask).map((l) => ({ ...l, side: "ask" })),
-        ...book.bids.filter((l) => l.quantity >= threshold.bid).map((l) => ({ ...l, side: "bid" })),
-      ]
-        .map((l) => {
-          const c = coverage.get(key8(l.side, l.price));
-          const tracked = c && c.count > 0;
-          return {
-            side: l.side,
-            price: l.price,
-            bookQuantity: l.quantity,
-            trackedOrders: tracked ? c.count : 0,
-            trackedQuantity: tracked ? c.qty : 0,
-            coveragePct: tracked && l.quantity > 0 ? Math.min(100, Math.round((c.qty / l.quantity) * 100)) : 0,
-            oldestActiveAt: tracked ? c.oldest : null,
-            // nothing tracked here: resting before Yeti started watching, or brand new
-            untracked: tracked ? null : "unseen",
-            trackingSince,
-          };
-        })
-        .sort((a, b) => b.bookQuantity - a.bookQuantity)
-    : [];
+  const mid =
+    book && book.asks[0] && book.bids[0] ? (book.asks[0].price + book.bids[0].price) / 2 : null;
+
+  const qualifies = (side, l) => {
+    const t = thresholdFor(threshold, side);
+    return l.quantity >= t || (openKeys.has(key8(side, l.price)) && l.quantity >= t * WALL_EXIT_RATIO);
+  };
+
+  const open = [];
+  if (book) {
+    for (const side of ["ask", "bid"]) {
+      const rows = side === "ask" ? book.asks : book.bids;
+      rows.forEach((l, rank) => {
+        if (!qualifies(side, l)) return;
+        const c = coverage.get(key8(side, l.price));
+        const tracked = c && c.count > 0;
+        // Tracked can exceed the book when an order was cancelled/filled but its
+        // event hasn't arrived yet. Capping that at 100% made it read as "fully
+        // covered"; flag it instead.
+        const exceeds = tracked && c.qty > l.quantity * 1.05;
+        open.push({
+          side,
+          price: l.price,
+          bookQuantity: l.quantity,
+          rank,                                           // 0 = best price on its side
+          distancePct: mid ? Number((Math.abs(l.price - mid) / mid * 100).toFixed(3)) : null,
+          trackedOrders: tracked ? c.count : 0,
+          trackedQuantity: tracked ? c.qty : 0,
+          trackedExceedsBook: Boolean(exceeds),
+          coveragePct: tracked && !exceeds && l.quantity > 0
+            ? Math.min(100, Math.round((c.qty / l.quantity) * 100)) : null,
+          oldestActiveAt: tracked ? c.oldest : null,
+          // nothing tracked here: resting before Yeti started watching, or brand new
+          untracked: tracked ? null : "unseen",
+          trackingSince,
+        });
+      });
+    }
+    open.sort((a, b) => b.bookQuantity - a.bookQuantity);
+  }
+
+  openKeys.clear();
+  for (const w of open) openKeys.add(key8(w.side, w.price));
 
   const bestAsk = book?.asks?.[0]?.price ?? null;
   const bestBid = book?.bids?.[0]?.price ?? null;

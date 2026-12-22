@@ -36,11 +36,17 @@ events.push({ ...S, status: "Placed", timestamp: NOW - 600000, event_digest: "sp
 const M = { order_id: ID("6", 1), type: "sell", price: 0.61, original_quantity: 25000, remaining_quantity: 25000, filled_quantity: 0 };
 events.push({ ...M, status: "Modified", timestamp: NOW - 500000, event_digest: "mm" }, { ...M, status: "Canceled", timestamp: NOW - 400000, event_digest: "mc" });
 
+// two resting bids at 0.5886 that add up to MORE than the book shows (stale-order case)
+for (const [i, q] of [[1, 15000], [2, 15000]]) {
+  events.push({ order_id: ID("5", i), type: "buy", price: 0.5886, original_quantity: q, remaining_quantity: q, filled_quantity: 0, status: "Placed", timestamp: NOW - 120000, event_digest: "x" + i });
+}
+
 // maker fills the order feed never reported
 const trades = [];
 for (let i = 0; i < 4000; i += 40) if ((i / 40) % 3 === 0) trades.push({ trade_id: "t" + i, maker_order_id: ID("9", i), taker_order_id: "x", price: 0.58, base_volume: 800, timestamp: NOW - 1500000 + Math.floor((i / 4000) * 1450000) + 8000 });
 
 let indexerDown = false;
+let hoverQty = 10500;   // a bid level hovering around the 10,000 threshold
 globalThis.fetch = async (u) => {
   if (indexerDown) throw new Error("indexer down");
   const url = new URL(u);
@@ -48,18 +54,18 @@ globalThis.fetch = async (u) => {
   let body = [];
   if (url.pathname.startsWith("/order_updates")) body = events.filter((e) => e.timestamp >= a && e.timestamp <= b).slice(0, lim);
   else if (url.pathname.startsWith("/trades")) body = trades.filter((t) => t.timestamp >= a && t.timestamp <= b);
-  else if (url.pathname.startsWith("/orderbook")) body = { asks: [["0.59", "15000"], ["0.5905", "6823"], ["0.591", "300"]], bids: [["0.589", "12000"], ["0.5885", "200"]], timestamp: Date.now() };
+  else if (url.pathname.startsWith("/orderbook")) body = { asks: [["0.59", "15000"], ["0.5905", "6823"], ["0.591", "300"]], bids: [["0.589", "12000"], ["0.5887", String(hoverQty)], ["0.5886", "12000"], ["0.5885", "200"]], timestamp: Date.now() };
   return new Response(JSON.stringify(body), { status: 200 });
 };
 
 // ── fake D1 (only what the Worker uses) + fake Durable Object state ─────────
 const db = {
-  meta: new Map(), writes: 0, limit: false,
+  meta: new Map(), writes: 0, reads: 0, limit: false,
   prepare(sql) {
     return {
       args: [],
       bind(...a) { this.args = a; return this; },
-      async first() { const m = sql.match(/key = '(\w+)'/); return db.meta.has(m[1]) ? { value: db.meta.get(m[1]) } : null; },
+      async first() { db.reads++; const m = sql.match(/key = '(\w+)'/); return db.meta.has(m[1]) ? { value: db.meta.get(m[1]) } : null; },
       async run() {
         if (db.limit) throw new Error("D1_ERROR: D1 DB reached its daily row write limit");
         db.meta.set("snapshot", this.args[0]); db.writes++;
@@ -77,7 +83,7 @@ const makeState = (store = new Map()) => {
     },
   };
 };
-const env = { DB: db, POOL: "SUI_USDC", INDEXER: "https://x", TICK_MS: "5000", WALL_THRESHOLD_ASK: "5000", WALL_THRESHOLD_BID: "10000", MIN_REST_MS: "10000", SUSTAINED_MS: "60000", WINDOW_MS: "1800000", MIN_TRACK: "25" };
+const env = { DB: db, POOL: "SUI_USDC", INDEXER: "https://x", TICK_MS: "5000", WALL_THRESHOLD_ASK: "5000", WALL_THRESHOLD_BID: "10000", MIN_REST_MS: "10000", SUSTAINED_MS: "60000", WINDOW_MS: "1800000", MIN_TRACK: "25", SNAPSHOT_TTL_MS: "0", RATE_BURST: "0" };
 
 const state = makeState();
 const ticker = new Ticker(state, env);
@@ -160,6 +166,48 @@ check("restart restores open wall orders", ticker2.restored === saved.orders.len
 await ticker2.alarm(); await ticker2.alarm(); await ticker2.alarm(); await ticker2.alarm();
 const [, sum3] = await api("/api/summary");
 check("after restart the window is rebuilt from the indexer", sum3.cancelledNoFill > 1000000, `noFill ${sum3.cancelledNoFill}`);
+
+// 7b. new behaviour ------------------------------------------------------------
+const [, st2] = await api("/api/state");
+check("/api/state returns summary + walls + book in one response",
+  st2.summary && st2.walls && st2.book && st2.book.asks.length > 0);
+check("book states its depth limit", st2.book.limited === true && st2.book.levels.asks === 3 && st2.book.levels.bids === 4,
+  JSON.stringify(st2.book.levels));
+
+const exc = st2.walls.open.find((w) => w.side === "bid" && w.price === 0.5886);
+check("tracked > book is flagged, not shown as 100%", exc && exc.trackedExceedsBook === true && exc.coveragePct === null,
+  exc ? `tracked ${exc.trackedQuantity} vs book ${exc.bookQuantity}` : "level missing");
+check("walls carry distance from mid and rank", exc && exc.distancePct > 0 && Number.isInteger(exc.rank), `${exc?.distancePct}%, rank ${exc?.rank}`);
+
+// hysteresis: 10,500 enters; 8,500 (>= 80% of 10,000) stays; 7,900 leaves
+const isOpen = async () => { await ticker.alarm(); const [, w] = await api("/api/walls"); return w.open.some((x) => x.side === "bid" && x.price === 0.5887); };
+check("level at 10,500 SUI is an open wall", await isOpen());
+hoverQty = 8500;
+check("dips to 8,500 SUI but stays (hysteresis)", await isOpen());
+hoverQty = 7900;
+check("only leaves once below 80% of the threshold", !(await isOpen()));
+hoverQty = 10100;
+check("re-enters at the threshold", await isOpen());
+
+// burst protection: 40 parallel requests share one D1 read
+env.SNAPSHOT_TTL_MS = "2000";
+await new Promise((r) => setTimeout(r, 2100));
+const r0 = db.reads;
+const burst = await Promise.all(Array.from({ length: 40 }, () => api("/api/summary")));
+check("40 parallel requests all succeed", burst.every(([c]) => c === 200));
+check("...with at most 1 D1 read between them", db.reads - r0 <= 1, `${db.reads - r0} reads`);
+env.SNAPSHOT_TTL_MS = "0";
+
+// rate limiter: per-client token bucket
+env.RATE_BURST = "10"; env.RATE_PER_SEC = "0.0001";
+const hit = async (ip) => (await worker.fetch(new Request("https://t/api/summary", { headers: { "cf-connecting-ip": ip } }), env));
+const codes = []; for (let i = 0; i < 25; i++) codes.push((await hit("1.2.3.4")).status);
+const limited = await hit("1.2.3.4");
+check("a client over its burst gets 429", codes.filter((c) => c === 200).length === 10 && codes.includes(429),
+  `${codes.filter((c) => c === 200).length} ok, ${codes.filter((c) => c === 429).length} limited`);
+check("429 carries Retry-After", limited.status === 429 && Number(limited.headers.get("retry-after")) >= 1);
+check("other clients are unaffected", (await hit("5.6.7.8")).status === 200);
+env.RATE_BURST = "0";
 
 // 8. read-only API
 const [m] = await api("/api/book", { method: "POST", body: "{}" });

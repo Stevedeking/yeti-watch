@@ -19,14 +19,9 @@
   <meta name="twitter:description" content="See the walls. Track the bluffs.">
   <meta name="twitter:image" content="/og-card.png">
 
+  <link rel="icon" href="/favicon.ico" sizes="any">
   <link rel="icon" type="image/png" sizes="32x32" href="/favicon.png">
   <link rel="apple-touch-icon" href="/apple-touch-icon.png">
-
-  <!-- F-15: fonts moved out of style.css (@import) so they no longer form a
-       CSS -> CSS -> font serial chain. Preconnect cuts the handshake cost. -->
-  <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap">
 
   <link rel="stylesheet" href="/src/css/style.css">
 </head>
@@ -42,6 +37,7 @@
     </header>
 
     <!-- F-04: connection / staleness state. Populated by app.js. -->
+    <p id="sr-status" class="sr-only" role="status" aria-live="polite"></p>
     <div id="status-banner" class="status-banner" role="status" aria-live="polite" hidden></div>
 
     <main class="dashboard">
@@ -54,7 +50,7 @@
 
         <div class="market-price">
           <span class="price-label">Mid price</span>
-          <strong id="mid-price" aria-live="polite" aria-atomic="true">---</strong>
+          <strong id="mid-price">---</strong>
           <span class="price-unit">USDC</span>
           <span id="price-asof" class="price-asof"></span>
         </div>
@@ -65,7 +61,7 @@
       <section class="trust-panel">
         <div class="trust-content">
           <span class="trust-label">Wall cancellations, no fill</span>
-          <strong id="trust-score" aria-live="polite" aria-atomic="true">--</strong>
+          <strong id="trust-score">--</strong>
           <p id="trust-note">Wall-sized SUI cancelled unfilled after 10s &middot; last 30 min</p>
         </div>
 
@@ -87,13 +83,17 @@
               <span>Sell orders</span>
             </div>
 
-            <div class="book-columns" role="row">
-              <span role="columnheader">Price <small>(USDC)</small></span>
-              <span role="columnheader">Amount <small>(SUI)</small></span>
-            </div>
+            <!-- the header row now lives INSIDE the table, so screen readers
+                 associate each column header with its cells -->
+            <div class="book-table" role="table" aria-labelledby="asks-heading">
+              <div class="book-columns" role="row">
+                <span role="columnheader">Price <small>(USDC)</small></span>
+                <span role="columnheader">Amount <small>(SUI)</small></span>
+              </div>
 
-            <div class="book-side asks" id="asks" role="table" aria-labelledby="asks-heading">
-              <p class="book-loading">Loading sell orders...</p>
+              <div class="book-side asks" id="asks" role="rowgroup">
+                <p class="book-loading">Loading sell orders...</p>
+              </div>
             </div>
           </div>
 
@@ -102,13 +102,17 @@
               <span>Buy orders</span>
             </div>
 
-            <div class="book-columns" role="row">
-              <span role="columnheader">Price <small>(USDC)</small></span>
-              <span role="columnheader">Amount <small>(SUI)</small></span>
-            </div>
+            <!-- the header row now lives INSIDE the table, so screen readers
+                 associate each column header with its cells -->
+            <div class="book-table" role="table" aria-labelledby="bids-heading">
+              <div class="book-columns" role="row">
+                <span role="columnheader">Price <small>(USDC)</small></span>
+                <span role="columnheader">Amount <small>(SUI)</small></span>
+              </div>
 
-            <div class="book-side bids" id="bids" role="table" aria-labelledby="bids-heading">
-              <p class="book-loading">Loading buy orders...</p>
+              <div class="book-side bids" id="bids" role="rowgroup">
+                <p class="book-loading">Loading buy orders...</p>
+              </div>
             </div>
           </div>
         </div>
@@ -118,6 +122,8 @@
           <strong id="spread">---</strong>
           <span id="spread-bps" class="spread-bps"></span>
         </div>
+
+        <p id="book-note" class="book-note"></p>
       </section>
 
       <section class="wall-panel">

@@ -123,6 +123,58 @@ async function readSnapshot(env) {
   }
 }
 
+// Burst protection. The snapshot only changes every ~5s, so there is no reason for
+// N concurrent requests to make N database reads: they share one read, and its
+// result is reused for a couple of seconds. (40 parallel requests -> 1 D1 read.)
+const snap = { at: 0, value: null, inflight: null };
+
+function readSnapshotShared(env) {
+  const ttl = n(env.SNAPSHOT_TTL_MS, 2000);
+  if (snap.value && Date.now() - snap.at < ttl) return Promise.resolve(snap.value);
+  if (!snap.inflight) {
+    snap.inflight = readSnapshot(env)
+      .then((v) => {
+        snap.value = v;
+        snap.at = Date.now();
+        return v;
+      })
+      .finally(() => {
+        snap.inflight = null;
+      });
+  }
+  return snap.inflight;
+}
+
+// Per-client token bucket, kept in this isolate's memory. This is best-effort, not a
+// firewall: Cloudflare runs many isolates, so a determined client can spread across
+// them. It stops one client hammering a single isolate. A real limit belongs in a
+// Cloudflare rate-limiting rule (needs a custom domain).
+const buckets = new Map();
+
+function retryAfterSeconds(req, env) {
+  const burst = n(env.RATE_BURST, 50);
+  const perSec = n(env.RATE_PER_SEC, 4);
+  if (burst <= 0) return 0;
+
+  const ip = req.headers.get("cf-connecting-ip") || "anon";
+  const now = Date.now();
+  let b = buckets.get(ip);
+  if (!b) {
+    b = { tokens: burst, at: now };
+    buckets.set(ip, b);
+  }
+  b.tokens = Math.min(burst, b.tokens + ((now - b.at) / 1000) * perSec);
+  b.at = now;
+
+  if (buckets.size > 5000) {
+    for (const [k, v] of buckets) if (now - v.at > 60000) buckets.delete(k);
+  }
+
+  if (b.tokens < 1) return Math.max(1, Math.ceil((1 - b.tokens) / perSec));
+  b.tokens -= 1;
+  return 0;
+}
+
 async function tickerStatus(env) {
   if (!env.TICKER) return { error: "no ticker binding" };
   try {
@@ -146,24 +198,37 @@ async function handleApi(req, env, url) {
     });
   }
 
+  const wait = retryAfterSeconds(req, env);
+  if (wait) {
+    return new Response(JSON.stringify({ error: "rate limited", retryAfterSeconds: wait }), {
+      status: 429,
+      headers: {
+        "retry-after": String(wait),
+        "content-type": "application/json; charset=utf-8",
+        "cache-control": "no-store",
+        "access-control-allow-origin": "*",
+      },
+    });
+  }
+
   const now = Date.now();
 
   if (url.pathname === "/api/health") {
-    let snap = null;
+    let current = null;
     let readError = null;
     try {
-      snap = await readSnapshot(env);
+      current = await readSnapshotShared(env);
     } catch (err) {
       readError = String(err);
     }
-    const age = snap ? now - snap.builtAt : null;
+    const age = current ? now - current.builtAt : null;
     const ok = age !== null && age < 60000;
     // healthy: stay cheap. Not healthy: ask the ticker WHY (D1 limit vs indexer, etc.)
     const ticker = ok ? undefined : await tickerStatus(env);
     return json(
       {
         ok,
-        lastIngestOkAt: snap ? snap.builtAt : null,
+        lastIngestOkAt: current ? current.builtAt : null,
         ageMs: age,
         tickMs: n(env.TICK_MS, 5000),
         lastError: ticker?.lastError ?? (readError ? { message: readError } : null),
@@ -173,22 +238,27 @@ async function handleApi(req, env, url) {
     );
   }
 
-  const known = ["/api/summary", "/api/walls", "/api/book", "/api/audit"];
+  const known = ["/api/state", "/api/summary", "/api/walls", "/api/book", "/api/audit"];
   if (!known.includes(url.pathname)) return json({ error: "unknown endpoint" }, { status: 404, maxAge: 0 });
 
-  const snap = await readSnapshot(env);
-  if (!snap) return json({ error: "no snapshot yet" }, { status: 503, maxAge: 0 });
+  const cur = await readSnapshotShared(env);
+  if (!cur) return json({ error: "no snapshot yet" }, { status: 503, maxAge: 0 });
+
+  // staleMs is computed now, so the page can see when the snapshot stops moving
+  const summary = () => ({ ...cur.summary, staleMs: now - cur.builtAt, serverNow: now });
 
   switch (url.pathname) {
+    case "/api/state":
+      // summary + walls in ONE request: halves what each open tab costs
+      return json({ summary: summary(), walls: cur.walls, book: cur.book });
     case "/api/summary":
-      // staleMs is computed now, so the page can see when the snapshot stops moving
-      return json({ ...snap.summary, staleMs: now - snap.builtAt, serverNow: now });
+      return json(summary());
     case "/api/walls":
-      return json(snap.walls);
+      return json(cur.walls);
     case "/api/book":
-      return json(snap.book || { error: "no book snapshot yet" }, { maxAge: 2 });
+      return json(cur.book || { error: "no book snapshot yet" }, { maxAge: 2 });
     default:
-      return json(snap.audit, { maxAge: 10 });
+      return json(cur.audit, { maxAge: 10 });
   }
 }
 
@@ -205,31 +275,9 @@ export default {
       }
     }
 
-    // ── static assets ────────────────────────────────────────────────────────
-    const res = await env.ASSETS.fetch(req);
-    const headers = new Headers(res.headers);
-
-    // F-14: content-hashed assets are safe to cache forever
-    if (url.pathname.startsWith("/assets/")) {
-      headers.set("cache-control", "public, max-age=31536000, immutable");
-    } else if ((headers.get("content-type") || "").includes("text/html")) {
-      headers.set("cache-control", "no-cache");
-    }
-
-    // F-18: no soft-404s. Only real page navigations get the app shell.
-    const isNav =
-      req.headers.get("sec-fetch-mode") === "navigate" ||
-      (req.headers.get("accept") || "").includes("text/html");
-    const isHtml = (res.headers.get("content-type") || "").includes("text/html");
-
-    if (!isNav && url.pathname !== "/" && (res.status === 404 || isHtml)) {
-      return new Response("Not found", {
-        status: 404,
-        headers: { "content-type": "text/plain; charset=utf-8", "cache-control": "public, max-age=3600" },
-      });
-    }
-
-    return new Response(res.body, { status: res.status, headers });
+    // Static files are served by Cloudflare's assets layer without invoking this
+    // Worker (run_worker_first is limited to /api/*). This is only a fallback.
+    return env.ASSETS.fetch(req);
   },
 
   // Cron is only the watchdog now: it re-arms the Ticker if its alarm ever stopped.
